@@ -9,7 +9,7 @@ export const transactionsTable = pgTable("transactions", {
   amount: text("amount").notNull(),
   currency: text("currency").notNull().default("SOL"),
   status: text("status").notNull().default("pending"),
-  txSignature: text("tx_signature"),
+  txSignature: text("tx_signature").unique(),
   details: text("details"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });

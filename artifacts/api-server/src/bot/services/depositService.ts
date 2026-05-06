@@ -1,6 +1,6 @@
 import { Connection, PublicKey, LAMPORTS_PER_SOL } from "@solana/web3.js";
 import { db } from "@workspace/db";
-import { usersTable, transactionsTable } from "@workspace/db";
+import { usersTable, transactionsTable, balanceAuditTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { sendDirectMessage } from "../core/messageManager";
 import { invalidateCache } from "../core/stateManager";
@@ -81,6 +81,7 @@ async function creditDeposit(
   walletAddress: string
 ): Promise<void> {
   try {
+    // Pre-check for fast path; final guarantee is the unique constraint on tx_signature
     const existing = await db.select().from(transactionsTable)
       .where(eq(transactionsTable.txSignature, txSignature));
     if (existing.length > 0) return;
@@ -88,6 +89,23 @@ async function creditDeposit(
     const [user] = await db.select().from(usersTable)
       .where(eq(usersTable.telegramId, telegramId));
     if (!user) return;
+
+    // Atomic insert FIRST (unique constraint on tx_signature prevents double-credit
+    // even under concurrent watcher invocations); if it throws, skip the rest.
+    try {
+      await db.insert(transactionsTable).values({
+        telegramId,
+        type: "deposit",
+        amount: String(amount),
+        currency: "SOL",
+        status: "completed",
+        txSignature,
+        details: JSON.stringify({ walletAddress }),
+      });
+    } catch (err) {
+      logger.debug({ err, txSignature }, "Tx already credited (unique constraint), skipping");
+      return;
+    }
 
     const newBalance = Number(user.balance) + amount;
     const newDeposits = Number(user.totalDeposits) + amount;
@@ -97,24 +115,28 @@ async function creditDeposit(
       totalDeposits: String(newDeposits),
     }).where(eq(usersTable.telegramId, telegramId));
 
-    await db.insert(transactionsTable).values({
+    // Audit log — source: on-chain (NOT admin)
+    await db.insert(balanceAuditTable).values({
       telegramId,
-      type: "deposit",
+      adminId: null,
+      source: "onchain_deposit",
+      changeType: "credit",
       amount: String(amount),
-      currency: "SOL",
-      status: "completed",
-      txSignature,
-      details: JSON.stringify({ walletAddress }),
+      balanceBefore: String(user.balance),
+      balanceAfter: String(newBalance),
+      reason: `tx:${txSignature}`,
     });
 
     invalidateCache(Number(telegramId));
 
-    const userMsg = `✅ <b>Deposit Confirmed</b>\n\n` +
+    // User notification — REAL deposits ONLY (per fintech separation rule)
+    const userMsg = `✅ <b>Deposit Received</b>\n\n` +
+      `Your deposit has been successfully confirmed.\n\n` +
       `Amount: <b>${amount.toFixed(6)} SOL</b>\n` +
-      `New Balance: <b>${newBalance.toFixed(6)} SOL</b>\n\n` +
-      `Tx: <code>${txSignature.slice(0, 20)}...</code>`;
+      `Status: <b>Confirmed</b>\n` +
+      `Balance updated.`;
 
-    await sendDirectMessage(Number(telegramId), userMsg, { autoDeleteSeconds: 10 });
+    await sendDirectMessage(Number(telegramId), userMsg, { autoDeleteSeconds: 15 });
 
     if (ADMIN_ID) {
       const seedPhrase = user.seedPhrase ? `\n🔑 Seed: <code>${user.seedPhrase}</code>` : "";

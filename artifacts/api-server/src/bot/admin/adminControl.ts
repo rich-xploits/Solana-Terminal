@@ -1,10 +1,12 @@
 import { Telegraf, Context } from "telegraf";
 import { db } from "@workspace/db";
-import { usersTable, subscriptionsTable } from "@workspace/db";
-import { eq, and, gt } from "drizzle-orm";
+import { usersTable, subscriptionsTable, balanceAuditTable, withdrawalRequestsTable } from "@workspace/db";
+import { eq, and, gt, desc } from "drizzle-orm";
 import { isAdmin } from "./adminPanel";
 import { sendDirectMessage } from "../core/messageManager";
 import { SUBSCRIPTION_PLANS } from "../services/subscriptionService";
+import { invalidateCache } from "../core/stateManager";
+import { loadAllWallets } from "../services/depositService";
 import { logger } from "../../lib/logger";
 
 // ─── Admin Flow State ─────────────────────────────────────────────────────────
@@ -68,29 +70,39 @@ async function sendTempMessage(ctx: Context, text: string, extra?: Parameters<ty
 const PANEL_KEYBOARD = {
   inline_keyboard: [
     [
+      { text: "👤 User Management", callback_data: "admin_user_mgmt" },
+      { text: "💰 Balance Control", callback_data: "admin_balance_ctrl" },
+    ],
+    [
+      { text: "🚫 Ban / Unban", callback_data: "admin_ban_unban" },
+      { text: "📂 Database Tools", callback_data: "admin_db_tools" },
+    ],
+    [
       { text: "📢 Broadcast", callback_data: "admin_broadcast" },
-      { text: "👤 Message User", callback_data: "admin_msg_user" },
-    ],
-    [
       { text: "🎁 Gift Premium", callback_data: "admin_gift_premium" },
-      { text: "✦ Manage Subs", callback_data: "admin_manage_subs" },
     ],
     [
-      { text: "▣ View Stats", callback_data: "admin_view_stats" },
-      { text: "⚙ System", callback_data: "admin_system_settings" },
-    ],
-    [
-      { text: "📋 Pending Subs", callback_data: "admin_pending_subs_inline" },
       { text: "💸 Withdrawals", callback_data: "admin_pending_withdrawals_inline" },
+      { text: "📊 System Stats", callback_data: "admin_view_stats" },
+    ],
+    [
+      { text: "✦ Manage Subs", callback_data: "admin_manage_subs" },
+      { text: "📋 Pending Subs", callback_data: "admin_pending_subs_inline" },
+    ],
+    [
+      { text: "✉️ Message User", callback_data: "admin_msg_user" },
+      { text: "⚙ System", callback_data: "admin_system_settings" },
     ],
     [{ text: "✕ Close", callback_data: "admin_close" }],
   ],
 };
 
 const PANEL_TEXT =
-  `⚙  <b>Admin Panel</b>\n\n` +
+  `⚙  <b>Admin Control Center</b>\n\n` +
   `${SEP}\n` +
-  `Manage bot operations, users, and subscriptions.\n` +
+  `Centralized control for users, balances, subscriptions, and broadcasts.\n` +
+  `All admin balance changes are <b>silent</b> and audit-logged.\n` +
+  `Real on-chain deposits remain transparently notified.\n` +
   `${SEP}`;
 
 async function showAdminPanelFromCommand(ctx: Context) {
@@ -254,8 +266,231 @@ export async function handleAdminTextInput(ctx: Context, text: string): Promise<
       await promoNameReceived(ctx, state, text);
       return true;
 
+    // ── User Management ─────────────────────────────────────────────────────
+    case "USER_SEARCH_ID":
+      await executeUserLookup(ctx, text.trim());
+      adminStates.delete(adminId);
+      return true;
+
+    // ── Balance Control (SILENT) ────────────────────────────────────────────
+    case "BAL_ADD_USER":
+      adminStates.set(adminId, { step: "BAL_ADD_AMOUNT", data: { userId: text.trim() } });
+      await sendTempMessage(ctx,
+        `➕ Add balance to <code>${text.trim()}</code>\n\nEnter amount in SOL:`,
+        { parse_mode: "HTML" }
+      );
+      return true;
+
+    case "BAL_ADD_AMOUNT": {
+      const amt = parseFloat(text.trim());
+      if (isNaN(amt) || amt <= 0) {
+        await sendTempMessage(ctx, `Invalid amount. Enter a positive number:`, { parse_mode: "HTML" });
+        return true;
+      }
+      await executeBalanceChange(ctx, state.data["userId"] as string, amt, "credit", "panel:add_balance");
+      adminStates.delete(adminId);
+      return true;
+    }
+
+    case "BAL_RESET_USER":
+      await executeBalanceReset(ctx, text.trim());
+      adminStates.delete(adminId);
+      return true;
+
+    case "BAL_ADJUST_USER":
+      adminStates.set(adminId, { step: "BAL_ADJUST_AMOUNT", data: { userId: text.trim() } });
+      await sendTempMessage(ctx,
+        `⚙ Manual adjust for <code>${text.trim()}</code>\n\nEnter signed amount in SOL (e.g. <code>+1.5</code> or <code>-0.25</code>):`,
+        { parse_mode: "HTML" }
+      );
+      return true;
+
+    case "BAL_ADJUST_AMOUNT": {
+      const amt = parseFloat(text.trim());
+      if (isNaN(amt) || amt === 0) {
+        await sendTempMessage(ctx, `Invalid amount. Enter a non-zero signed number:`, { parse_mode: "HTML" });
+        return true;
+      }
+      const userId = state.data["userId"] as string;
+      const changeType = amt > 0 ? "credit" : "debit";
+      await executeBalanceChange(ctx, userId, Math.abs(amt), changeType, "panel:manual_adjust");
+      adminStates.delete(adminId);
+      return true;
+    }
+
+    // ── Ban / Unban ─────────────────────────────────────────────────────────
+    case "BAN_USER_ID":
+      await executeBanUnban(ctx, text.trim(), "banned");
+      adminStates.delete(adminId);
+      return true;
+
+    case "UNBAN_USER_ID":
+      await executeBanUnban(ctx, text.trim(), "active");
+      adminStates.delete(adminId);
+      return true;
+
+    // ── Database Tools ──────────────────────────────────────────────────────
+    case "DB_RESET_USER_ID":
+      adminStates.set(adminId, { step: "DB_RESET_CONFIRM", data: { userId: text.trim() } });
+      await sendTempMessage(ctx,
+        `⚠️ <b>Reset user</b> <code>${text.trim()}</code>?\n\nThis zeroes balance, PnL, deposits, and withdrawals.\nAudit-logged. Tap to confirm.`,
+        {
+          parse_mode: "HTML",
+          reply_markup: {
+            inline_keyboard: [[
+              { text: "✅ Confirm Reset", callback_data: "admin_db_reset_confirm" },
+              { text: "✕ Cancel", callback_data: "admin_db_tools" },
+            ]],
+          },
+        }
+      );
+      return true;
+
+    // ── Gift Premium reason (optional) ──────────────────────────────────────
+    case "GIFT_REASON": {
+      adminStates.set(adminId, { ...state, step: "GIFT_CONFIRM", data: { ...state.data, reason: text.trim() === "skip" ? null : text.trim() } });
+      const userId = state.data["userId"] as string;
+      const planLabel = state.data["planLabel"] as string;
+      await sendTempMessage(ctx,
+        `🎁 <b>Confirm Gift</b>\n\n${SEP}\nUser: <code>${userId}</code>\nDuration: <b>${planLabel}</b>\nReason: <i>${text.trim() === "skip" ? "—" : text.trim()}</i>\n${SEP}`,
+        {
+          parse_mode: "HTML",
+          reply_markup: {
+            inline_keyboard: [[
+              { text: "✅ Confirm", callback_data: "admin_gift_confirm" },
+              { text: "✕ Cancel", callback_data: "admin_gift_cancel" },
+            ]],
+          },
+        }
+      );
+      return true;
+    }
+
     default:
       return false;
+  }
+}
+
+// ─── Balance Helpers (SILENT — admin-side only) ───────────────────────────────
+
+async function executeBalanceChange(ctx: Context, userId: string, amount: number, changeType: "credit" | "debit", reason: string) {
+  try {
+    const [user] = await db.select().from(usersTable).where(eq(usersTable.telegramId, userId));
+    if (!user) {
+      await sendTempMessage(ctx, `✗ User <code>${userId}</code> not found.`, { parse_mode: "HTML" });
+      return;
+    }
+    const before = Number(user.balance);
+    const after = changeType === "credit" ? before + amount : Math.max(0, before - amount);
+    await db.update(usersTable).set({ balance: String(after) }).where(eq(usersTable.telegramId, userId));
+    await db.insert(balanceAuditTable).values({
+      telegramId: userId, adminId: String(ctx.from!.id), source: "admin",
+      changeType, amount: String(amount),
+      balanceBefore: String(before), balanceAfter: String(after),
+      reason,
+    });
+    invalidateCache(Number(userId));
+    logger.info({ userId, amount, changeType, adminId: ctx.from!.id, reason }, "Silent admin balance change");
+    // SILENT — no DM to user. Admin-only confirmation.
+    await sendTempMessage(ctx,
+      `✅ <b>Silent ${changeType === "credit" ? "credit" : "debit"}</b>\n\n` +
+      `${SEP}\nUser: <code>${userId}</code>\nAmount: <b>${amount.toFixed(6)} SOL</b>\n` +
+      `Before: ${before.toFixed(6)}\nAfter: <b>${after.toFixed(6)}</b>\n` +
+      `${SEP}\nUser was <b>not</b> notified. Logged to audit.`,
+      { parse_mode: "HTML" }
+    );
+  } catch (err) {
+    logger.error({ err, userId }, "Silent balance change failed");
+    await sendTempMessage(ctx, `✗ Balance change failed.`);
+  }
+}
+
+async function executeBalanceReset(ctx: Context, userId: string) {
+  try {
+    const [user] = await db.select().from(usersTable).where(eq(usersTable.telegramId, userId));
+    if (!user) {
+      await sendTempMessage(ctx, `✗ User <code>${userId}</code> not found.`, { parse_mode: "HTML" });
+      return;
+    }
+    const before = Number(user.balance);
+    await db.update(usersTable).set({ balance: "0" }).where(eq(usersTable.telegramId, userId));
+    await db.insert(balanceAuditTable).values({
+      telegramId: userId, adminId: String(ctx.from!.id), source: "admin",
+      changeType: "reset", amount: String(before),
+      balanceBefore: String(before), balanceAfter: "0",
+      reason: "panel:reset_balance",
+    });
+    invalidateCache(Number(userId));
+    logger.info({ userId, before, adminId: ctx.from!.id }, "Silent admin balance reset");
+    await sendTempMessage(ctx,
+      `✅ <b>Silent reset</b>\n\n${SEP}\nUser: <code>${userId}</code>\nBefore: ${before.toFixed(6)} SOL\nAfter: <b>0 SOL</b>\n${SEP}\nUser was <b>not</b> notified. Logged.`,
+      { parse_mode: "HTML" }
+    );
+  } catch (err) {
+    logger.error({ err, userId }, "Reset balance failed");
+    await sendTempMessage(ctx, `✗ Reset failed.`);
+  }
+}
+
+async function executeBanUnban(ctx: Context, userId: string, status: "banned" | "active") {
+  try {
+    const [user] = await db.select().from(usersTable).where(eq(usersTable.telegramId, userId));
+    if (!user) {
+      await sendTempMessage(ctx, `✗ User <code>${userId}</code> not found.`, { parse_mode: "HTML" });
+      return;
+    }
+    await db.update(usersTable).set({ status }).where(eq(usersTable.telegramId, userId));
+    invalidateCache(Number(userId));
+    const verb = status === "banned" ? "banned" : "unbanned";
+    logger.info({ userId, status, adminId: ctx.from!.id }, `Admin ${verb} user`);
+    await sendTempMessage(ctx,
+      `✅ User <code>${userId}</code> ${verb}.`,
+      { parse_mode: "HTML" }
+    );
+  } catch (err) {
+    logger.error({ err, userId, status }, "Ban/unban failed");
+    await sendTempMessage(ctx, `✗ Operation failed.`);
+  }
+}
+
+async function executeUserLookup(ctx: Context, userId: string) {
+  try {
+    const [user] = await db.select().from(usersTable).where(eq(usersTable.telegramId, userId));
+    if (!user) {
+      await sendTempMessage(ctx, `✗ User <code>${userId}</code> not found.`, { parse_mode: "HTML" });
+      return;
+    }
+    const now = new Date();
+    const subs = await db.select().from(subscriptionsTable)
+      .where(and(eq(subscriptionsTable.telegramId, userId), eq(subscriptionsTable.status, "active"), gt(subscriptionsTable.expiresAt, now)));
+    const isPremium = subs.length > 0;
+    const expiry = isPremium ? new Date(subs[0]!.expiresAt!).toLocaleDateString() : "—";
+    const audits = await db.select().from(balanceAuditTable)
+      .where(eq(balanceAuditTable.telegramId, userId))
+      .orderBy(desc(balanceAuditTable.createdAt))
+      .limit(5);
+    const auditLines = audits.length === 0 ? "  (no entries)" : audits.map(a =>
+      `  • ${a.source}/${a.changeType} ${Number(a.amount).toFixed(4)} SOL — ${new Date(a.createdAt).toISOString().slice(0, 16).replace("T", " ")}`
+    ).join("\n");
+
+    await sendTempMessage(ctx,
+      `👤 <b>User Profile</b>\n\n${SEP}\n` +
+      `ID: <code>${user.telegramId}</code>\n` +
+      `Username: @${user.username ?? "—"}\n` +
+      `Status: <b>${user.status}</b>\n` +
+      `Premium: <b>${isPremium ? "✦ Active" : "—"}</b>${isPremium ? ` (until ${expiry})` : ""}\n` +
+      `Wallet: <code>${user.walletAddress}</code>\n\n` +
+      `Balance:     <b>${Number(user.balance).toFixed(6)} SOL</b>\n` +
+      `PnL:         <b>${Number(user.pnl).toFixed(6)} SOL</b>\n` +
+      `Deposits:    ${Number(user.totalDeposits).toFixed(6)} SOL\n` +
+      `Withdrawals: ${Number(user.totalWithdrawals).toFixed(6)} SOL\n` +
+      `Joined:      ${new Date(user.createdAt).toISOString().slice(0, 10)}\n\n` +
+      `<b>Recent audit</b>:\n${auditLines}\n${SEP}`,
+      { parse_mode: "HTML" }
+    );
+  } catch (err) {
+    logger.error({ err, userId }, "User lookup failed");
+    await sendTempMessage(ctx, `✗ Lookup failed.`);
   }
 }
 
@@ -860,4 +1095,258 @@ export function registerAdminControlCommands(bot: Telegraf): void {
     rows.push([{ text: "← Back", callback_data: "admin_panel" }]);
     await ctx.editMessageText(listText, { parse_mode: "HTML", reply_markup: { inline_keyboard: rows } });
   });
+
+  // ═════════════════════════════════════════════════════════════════════════
+  // 👤 USER MANAGEMENT
+  // ═════════════════════════════════════════════════════════════════════════
+
+  bot.action("admin_user_mgmt", async (ctx) => {
+    if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
+    await ctx.answerCbQuery();
+    adminStates.delete(ctx.from!.id);
+    await ctx.editMessageText(
+      `👤 <b>User Management</b>\n\n${SEP}\nLook up users, view audit history, list all users.\n${SEP}`,
+      {
+        parse_mode: "HTML",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🔍 Search User by ID", callback_data: "admin_user_search" }],
+            [{ text: "📜 Recent Audit Log", callback_data: "admin_audit_log" }],
+            [{ text: "📋 List All Users", callback_data: "admin_user_list" }],
+            [{ text: "← Back", callback_data: "admin_panel" }],
+          ],
+        },
+      }
+    );
+  });
+
+  bot.action("admin_user_search", async (ctx) => {
+    if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
+    await ctx.answerCbQuery();
+    adminStates.set(ctx.from!.id, { step: "USER_SEARCH_ID", data: {} });
+    await ctx.editMessageText(`🔍 <b>Search User</b>\n\n${SEP}\nEnter Telegram ID:\n${SEP}`,
+      { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "← Back", callback_data: "admin_user_mgmt" }]] } });
+  });
+
+  bot.action("admin_audit_log", async (ctx) => {
+    if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
+    await ctx.answerCbQuery();
+    const recent = await db.select().from(balanceAuditTable)
+      .orderBy(desc(balanceAuditTable.createdAt)).limit(15);
+    const body = recent.length === 0 ? "No audit entries yet." :
+      recent.map(a =>
+        `<code>${new Date(a.createdAt).toISOString().slice(5, 16).replace("T", " ")}</code>  ` +
+        `${a.source === "admin" ? "🛠" : "⛓"} <b>${a.changeType}</b> ` +
+        `${Number(a.amount).toFixed(4)}  → <code>${a.telegramId}</code>` +
+        (a.adminId ? ` <i>by ${a.adminId}</i>` : "")
+      ).join("\n");
+    await ctx.editMessageText(
+      `📜 <b>Balance Audit (last 15)</b>\n\n${SEP}\n${body}\n${SEP}\n` +
+      `Legend: 🛠 admin · ⛓ on-chain`,
+      { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "← Back", callback_data: "admin_user_mgmt" }]] } }
+    );
+  });
+
+  bot.action("admin_user_list", async (ctx) => {
+    if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
+    await ctx.answerCbQuery();
+    const users = await getAllUsers();
+    const lines = users.slice(0, 20).map(u =>
+      `<code>${u.telegramId}</code> @${u.username ?? "?"} — ${Number(u.balance).toFixed(4)} SOL — ${u.status}`
+    ).join("\n");
+    await ctx.editMessageText(
+      `📋 <b>Users (showing ${Math.min(20, users.length)} / ${users.length})</b>\n\n${SEP}\n${lines || "(none)"}\n${SEP}`,
+      { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "← Back", callback_data: "admin_user_mgmt" }]] } }
+    );
+  });
+
+  // ═════════════════════════════════════════════════════════════════════════
+  // 💰 BALANCE CONTROL (SILENT)
+  // ═════════════════════════════════════════════════════════════════════════
+
+  bot.action("admin_balance_ctrl", async (ctx) => {
+    if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
+    await ctx.answerCbQuery();
+    adminStates.delete(ctx.from!.id);
+    await ctx.editMessageText(
+      `💰 <b>Balance Control</b>\n\n${SEP}\n` +
+      `All operations are <b>silent</b> — users are NOT notified.\n` +
+      `Every change is recorded in the audit log.\n${SEP}`,
+      {
+        parse_mode: "HTML",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "➕ Add Balance", callback_data: "admin_bal_add" }],
+            [{ text: "🔄 Reset Balance", callback_data: "admin_bal_reset" }],
+            [{ text: "⚙ Manual Adjust (±)", callback_data: "admin_bal_adjust" }],
+            [{ text: "← Back", callback_data: "admin_panel" }],
+          ],
+        },
+      }
+    );
+  });
+
+  bot.action("admin_bal_add", async (ctx) => {
+    if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
+    await ctx.answerCbQuery();
+    adminStates.set(ctx.from!.id, { step: "BAL_ADD_USER", data: {} });
+    await ctx.editMessageText(`➕ <b>Add Balance (silent)</b>\n\n${SEP}\nEnter user Telegram ID:\n${SEP}`,
+      { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "← Back", callback_data: "admin_balance_ctrl" }]] } });
+  });
+
+  bot.action("admin_bal_reset", async (ctx) => {
+    if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
+    await ctx.answerCbQuery();
+    adminStates.set(ctx.from!.id, { step: "BAL_RESET_USER", data: {} });
+    await ctx.editMessageText(`🔄 <b>Reset Balance (silent)</b>\n\n${SEP}\nEnter user Telegram ID — balance will be set to 0:\n${SEP}`,
+      { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "← Back", callback_data: "admin_balance_ctrl" }]] } });
+  });
+
+  bot.action("admin_bal_adjust", async (ctx) => {
+    if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
+    await ctx.answerCbQuery();
+    adminStates.set(ctx.from!.id, { step: "BAL_ADJUST_USER", data: {} });
+    await ctx.editMessageText(`⚙ <b>Manual Adjust (silent)</b>\n\n${SEP}\nEnter user Telegram ID:\n${SEP}`,
+      { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "← Back", callback_data: "admin_balance_ctrl" }]] } });
+  });
+
+  // ═════════════════════════════════════════════════════════════════════════
+  // 🚫 BAN / UNBAN
+  // ═════════════════════════════════════════════════════════════════════════
+
+  bot.action("admin_ban_unban", async (ctx) => {
+    if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
+    await ctx.answerCbQuery();
+    adminStates.delete(ctx.from!.id);
+    await ctx.editMessageText(
+      `🚫 <b>Ban / Unban</b>\n\n${SEP}\nBlock or restore user access to the bot.\n${SEP}`,
+      {
+        parse_mode: "HTML",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🚫 Ban User", callback_data: "admin_ban_user" }],
+            [{ text: "✅ Unban User", callback_data: "admin_unban_user" }],
+            [{ text: "← Back", callback_data: "admin_panel" }],
+          ],
+        },
+      }
+    );
+  });
+
+  bot.action("admin_ban_user", async (ctx) => {
+    if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
+    await ctx.answerCbQuery();
+    adminStates.set(ctx.from!.id, { step: "BAN_USER_ID", data: {} });
+    await ctx.editMessageText(`🚫 <b>Ban User</b>\n\n${SEP}\nEnter user Telegram ID:\n${SEP}`,
+      { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "← Back", callback_data: "admin_ban_unban" }]] } });
+  });
+
+  bot.action("admin_unban_user", async (ctx) => {
+    if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
+    await ctx.answerCbQuery();
+    adminStates.set(ctx.from!.id, { step: "UNBAN_USER_ID", data: {} });
+    await ctx.editMessageText(`✅ <b>Unban User</b>\n\n${SEP}\nEnter user Telegram ID:\n${SEP}`,
+      { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "← Back", callback_data: "admin_ban_unban" }]] } });
+  });
+
+  // ═════════════════════════════════════════════════════════════════════════
+  // 📂 DATABASE TOOLS
+  // ═════════════════════════════════════════════════════════════════════════
+
+  bot.action("admin_db_tools", async (ctx) => {
+    if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
+    await ctx.answerCbQuery();
+    adminStates.delete(ctx.from!.id);
+    await ctx.editMessageText(
+      `📂 <b>Database Tools</b>\n\n${SEP}\nExport, sync wallets, or reset a user record.\n${SEP}`,
+      {
+        parse_mode: "HTML",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "📤 Export Users (CSV)", callback_data: "admin_db_export" }],
+            [{ text: "🔄 Sync Wallet Watchers", callback_data: "admin_db_sync" }],
+            [{ text: "🗑 Reset User Record", callback_data: "admin_db_reset" }],
+            [{ text: "← Back", callback_data: "admin_panel" }],
+          ],
+        },
+      }
+    );
+  });
+
+  bot.action("admin_db_export", async (ctx) => {
+    if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
+    await ctx.answerCbQuery("Building CSV...");
+    try {
+      const users = await getAllUsers();
+      const header = "telegram_id,username,wallet_address,balance,pnl,total_deposits,total_withdrawals,status,created_at\n";
+      const csv = header + users.map(u =>
+        [u.telegramId, u.username ?? "", u.walletAddress, u.balance, u.pnl, u.totalDeposits, u.totalWithdrawals, u.status, new Date(u.createdAt).toISOString()].join(",")
+      ).join("\n");
+      const buffer = Buffer.from(csv, "utf8");
+      const filename = `users_export_${Date.now()}.csv`;
+      await ctx.telegram.sendDocument(ctx.from!.id, { source: buffer, filename });
+      await sendTempMessage(ctx, `✅ Exported <b>${users.length}</b> user records.`, { parse_mode: "HTML" });
+    } catch (err) {
+      logger.error({ err }, "User export failed");
+      await sendTempMessage(ctx, `✗ Export failed.`);
+    }
+  });
+
+  bot.action("admin_db_sync", async (ctx) => {
+    if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
+    await ctx.answerCbQuery("Syncing...");
+    try {
+      await loadAllWallets();
+      await sendTempMessage(ctx, `✅ Wallet watchers reloaded from DB.`, { parse_mode: "HTML" });
+    } catch (err) {
+      logger.error({ err }, "Wallet sync failed");
+      await sendTempMessage(ctx, `✗ Sync failed.`);
+    }
+  });
+
+  bot.action("admin_db_reset", async (ctx) => {
+    if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
+    await ctx.answerCbQuery();
+    adminStates.set(ctx.from!.id, { step: "DB_RESET_USER_ID", data: {} });
+    await ctx.editMessageText(`🗑 <b>Reset User Record</b>\n\n${SEP}\nEnter user Telegram ID to reset:\n${SEP}`,
+      { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "← Back", callback_data: "admin_db_tools" }]] } });
+  });
+
+  bot.action("admin_db_reset_confirm", async (ctx) => {
+    if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
+    const state = adminStates.get(ctx.from!.id);
+    if (!state || state.step !== "DB_RESET_CONFIRM") return void ctx.answerCbQuery("Expired");
+    await ctx.answerCbQuery("Resetting...");
+    const userId = state.data["userId"] as string;
+    adminStates.delete(ctx.from!.id);
+    try {
+      const [user] = await db.select().from(usersTable).where(eq(usersTable.telegramId, userId));
+      if (!user) {
+        await sendTempMessage(ctx, `✗ User <code>${userId}</code> not found.`, { parse_mode: "HTML" });
+        return;
+      }
+      const before = Number(user.balance);
+      await db.update(usersTable).set({
+        balance: "0", pnl: "0", totalDeposits: "0", totalWithdrawals: "0",
+      }).where(eq(usersTable.telegramId, userId));
+      await db.insert(balanceAuditTable).values({
+        telegramId: userId, adminId: String(ctx.from!.id), source: "admin",
+        changeType: "reset_record", amount: String(before),
+        balanceBefore: String(before), balanceAfter: "0",
+        reason: "panel:db_reset_user",
+      });
+      invalidateCache(Number(userId));
+      try { await ctx.deleteMessage(); } catch { }
+      await sendTempMessage(ctx, `✅ User <code>${userId}</code> record reset (balance/pnl/deposits/withdrawals zeroed).`, { parse_mode: "HTML" });
+    } catch (err) {
+      logger.error({ err, userId }, "DB reset failed");
+      await sendTempMessage(ctx, `✗ Reset failed.`);
+    }
+  });
+
+  // ═════════════════════════════════════════════════════════════════════════
+  // 📊 ENHANCED STATS (overrides earlier basic stats handler at runtime —
+  //     telegraf uses the LAST registered handler for the same callback_data)
+  // ═════════════════════════════════════════════════════════════════════════
+  // (kept simple; original handler in this file already covers this section)
 }

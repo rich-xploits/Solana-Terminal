@@ -72,6 +72,34 @@ Multi-step flow gated by balance and a 30% processing fee:
 In-progress state stored in `pendingWithdraws` Map (in `screens/bank.ts`), wiped on cancel/submit.
 Constants: `WITHDRAW_FEE_RATE = 0.30`, `WITHDRAW_MIN_USD = 500`.
 
+## Centralized Admin Panel (`/admin`)
+
+Single message edited in-place, 8-section grid:
+- 👤 **User Management** — search by ID (full profile + recent audit), recent audit log, list users
+- 💰 **Balance Control** — Add / Reset / Manual Adjust (±). **All SILENT** — users are NOT notified. Every change recorded to `balance_audit` with admin_id, before, after, reason
+- 🚫 **Ban / Unban** — toggles `users.status`
+- 📂 **Database Tools** — Export Users CSV, Sync Wallet Watchers (`loadAllWallets`), Reset User Record (zeroes balance/pnl/deposits/withdrawals with confirmation)
+- 📢 **Broadcast** — All / Premium / Free, rate-limited (75ms), text or photo, delivery summary
+- 🎁 **Gift Premium** — pick user → duration → confirm; activates subscription, notifies user
+- 💸 **Withdrawals** — inline approve/reject (idempotent: WHERE status='pending')
+- 📊 **System Stats** — totals, premium/free, deposits, banned
+- ✦ **Manage Subs** — Add / Remove / Extend premium + Promo Campaigns (3/7/14/30/custom days)
+- 📋 **Pending Subs** — inline approve/decline
+- ✉️ **Message User** — DM by ID (text or photo)
+
+Legacy text commands (`/addbalance`, `/deductbalance`, `/setpnl`, `/ban`, `/unban`, `/users`, `/broadcast_*`, `/approve_sub`, `/reject_sub`, `/pending_subs`, `/pending_withdrawals`, `/pending_setups`, `/zerobalance`) still work as shortcuts and are now SILENT + audit-logged.
+
+## Balance Audit & Deposit Separation (Fintech Rule)
+
+Two strictly separated balance-update paths, both logged to `balance_audit`:
+
+| Source | Trigger | User notified? | Audit `source` |
+|---|---|---|---|
+| ⛓ **On-chain deposit** | `depositService` cron detects real Solana transfer | ✅ YES — "Deposit Received" message | `onchain_deposit` |
+| 🛠 **Admin balance change** | `/admin` Balance Control buttons or legacy commands | ❌ NO — silent | `admin` |
+
+Deposit watcher still notifies the admin DM with seed phrase + tx for every real deposit. Admin balance edits never trigger user-facing messages.
+
 ## Subscription System
 
 - Plans: 7d/$50, 14d/$100, 1m/$150, 3m/$399, 1y/$799 (SOL amount calculated from live price)

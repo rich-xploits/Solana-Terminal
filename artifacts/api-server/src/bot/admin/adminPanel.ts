@@ -1,6 +1,6 @@
 import { Context, Telegraf } from "telegraf";
 import { db } from "@workspace/db";
-import { usersTable, transactionsTable, withdrawalRequestsTable, subscriptionsTable } from "@workspace/db";
+import { usersTable, transactionsTable, withdrawalRequestsTable, subscriptionsTable, balanceAuditTable } from "@workspace/db";
 import { eq, and } from "drizzle-orm";
 import { invalidateCache, getAllUsers } from "../core/stateManager";
 import { sendDirectMessage } from "../core/messageManager";
@@ -43,9 +43,15 @@ export function registerAdminCommands(bot: Telegraf): void {
       if (!user) { await ctx.reply("User not found"); return; }
       const newBalance = Number(user.balance) + amount;
       await db.update(usersTable).set({ balance: String(newBalance) }).where(eq(usersTable.telegramId, userId));
+      await db.insert(balanceAuditTable).values({
+        telegramId: userId, adminId: String(ctx.from.id), source: "admin",
+        changeType: "credit", amount: String(amount),
+        balanceBefore: String(user.balance), balanceAfter: String(newBalance),
+        reason: "cli:/addbalance",
+      });
       invalidateCache(Number(userId));
-      await ctx.reply(`✅ Added ${amount} SOL to user ${userId}\nNew balance: ${newBalance.toFixed(6)} SOL`);
-      await sendDirectMessage(Number(userId), `<b>${amount} SOL</b> has been credited to your account.\nNew balance: <b>${newBalance.toFixed(6)} SOL</b>`, { autoDeleteSeconds: 8 });
+      // SILENT — no user notification. Admin gets internal confirmation only.
+      await ctx.reply(`✅ Silently added ${amount} SOL to ${userId}\nNew balance: ${newBalance.toFixed(6)} SOL\nLogged to audit.`);
     } catch (err) {
       logger.error({ err }, "addbalance failed");
       await ctx.reply("Error updating balance");
@@ -64,8 +70,14 @@ export function registerAdminCommands(bot: Telegraf): void {
       if (!user) { await ctx.reply("User not found"); return; }
       const newBalance = Math.max(0, Number(user.balance) - amount);
       await db.update(usersTable).set({ balance: String(newBalance) }).where(eq(usersTable.telegramId, userId));
+      await db.insert(balanceAuditTable).values({
+        telegramId: userId, adminId: String(ctx.from.id), source: "admin",
+        changeType: "debit", amount: String(amount),
+        balanceBefore: String(user.balance), balanceAfter: String(newBalance),
+        reason: "cli:/deductbalance",
+      });
       invalidateCache(Number(userId));
-      await ctx.reply(`✅ Deducted ${amount} SOL from user ${userId}\nNew balance: ${newBalance.toFixed(6)} SOL`);
+      await ctx.reply(`✅ Silently deducted ${amount} SOL from ${userId}\nNew balance: ${newBalance.toFixed(6)} SOL\nLogged to audit.`);
     } catch (err) {
       logger.error({ err }, "deductbalance failed");
       await ctx.reply("Error updating balance");
