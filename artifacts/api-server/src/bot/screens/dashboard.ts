@@ -22,72 +22,69 @@ export async function renderDashboard(ctx: Context, state: UserState): Promise<v
       const value = h.amount * info.price;
       const solValue = value / solPrice;
       const change = ((info.price - h.avgBuyPrice) / h.avgBuyPrice) * 100;
-      const changeStr = change >= 0 ? `🟢 +${change.toFixed(1)}%` : `🔴 ${change.toFixed(1)}%`;
-      holdingsText += `\n│ <b>${info.symbol}</b>  ${formatPrice(info.price)}  ${changeStr}\n│ Holdings: ${h.amount.toFixed(4)} ≈ ${solValue.toFixed(4)} SOL\n`;
+      const dir = change >= 0 ? "▲" : "▼";
+      holdingsText += `  ${info.symbol}  ${formatPrice(info.price)}  ${dir} ${Math.abs(change).toFixed(1)}%\n  ${h.amount.toFixed(4)} tokens  ≈ ${solValue.toFixed(4)} SOL\n\n`;
       portfolioValue += solValue;
     }
   } else {
-    holdingsText = "\n│ No holdings yet\n";
+    holdingsText = "  No positions open.\n";
   }
 
   const pnlSign = state.pnl >= 0 ? "+" : "";
-  const pnlStr = `${pnlSign}${state.pnl.toFixed(4)} SOL`;
-  const pnlIcon = state.pnl >= 0 ? "🟢" : "🔴";
+  const pnlDir = state.pnl >= 0 ? "▲" : "▼";
+  const pnlStr = `${pnlDir} ${pnlSign}${state.pnl.toFixed(4)} SOL`;
 
-  const subLine = activeSub?.expiresAt
-    ? `💎 <b>Premium:</b> Active until ${formatExpiry(new Date(activeSub.expiresAt))}`
-    : `⚪ <b>Premium:</b> No active subscription`;
+  const subStatus = activeSub?.expiresAt
+    ? `Active  ·  Expires ${formatExpiry(new Date(activeSub.expiresAt))}`
+    : `Inactive`;
 
   const text =
-    `╔════════════════════════╗\n` +
-    `║  ⚡ <b>SOLANA TRADING BOT</b>  ║\n` +
-    `╚════════════════════════╝\n\n` +
-    `👤 <b>Wallet</b>\n` +
-    `<code>${state.walletAddress.slice(0, 16)}...${state.walletAddress.slice(-8)}</code>\n\n` +
-    `💰 <b>Balance:</b> ${state.balance.toFixed(6)} SOL\n` +
-    `📊 <b>Portfolio:</b> ${portfolioValue.toFixed(6)} SOL\n` +
-    `${pnlIcon} <b>PnL:</b> ${pnlStr}\n` +
-    `💵 <b>SOL Price:</b> ${formatPrice(solPrice)}\n` +
-    `${subLine}\n\n` +
-    `━━━━━━ 📈 HOLDINGS ━━━━━━${holdingsText}\n` +
-    `━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-    `${state.autoRefresh ? "🟢 Auto-refresh ON" : "⚪ Auto-refresh OFF"}`;
+    `⌂  <b>Dashboard</b>\n` +
+    `<code>${state.walletAddress.slice(0, 6)}···${state.walletAddress.slice(-6)}</code>\n\n` +
+    `<b>Balance</b>\n` +
+    `${state.balance.toFixed(6)} SOL  ·  ${formatPrice(solPrice)} / SOL\n\n` +
+    `<b>Portfolio</b>  ·  <b>PnL</b>\n` +
+    `${portfolioValue.toFixed(6)} SOL  ·  ${pnlStr}\n\n` +
+    `<b>✦ Premium</b>\n` +
+    `${subStatus}\n\n` +
+    `▣  <b>Positions</b>\n` +
+    `${holdingsText}`;
 
   const keyboard = [
     [
-      { text: "🔄 Refresh", callback_data: "refresh_dashboard" },
-      { text: "📊 Portfolio", callback_data: "view_portfolio" },
+      { text: "↻  Refresh", callback_data: "refresh_dashboard" },
+      { text: "▣  Portfolio", callback_data: "view_portfolio" },
     ],
     [
-      { text: "🟢 Buy", callback_data: "goto_buy" },
-      { text: "🔴 Sell", callback_data: "goto_sell" },
+      { text: "Buy", callback_data: "goto_buy" },
+      { text: "Sell", callback_data: "goto_sell" },
     ],
     [
-      { text: "🪙 Tokens", callback_data: "view_tokens" },
-      { text: "📋 Orders", callback_data: "view_orders" },
+      { text: "≋  Tokens", callback_data: "view_tokens" },
+      { text: "≡  Orders", callback_data: "view_orders" },
     ],
     [
-      { text: "💳 Deposit Solana", callback_data: "view_deposit" },
-      { text: "💸 Withdraw", callback_data: "view_bank" },
+      { text: "⎔  Deposit", callback_data: "view_deposit" },
+      { text: "⎔  Withdraw", callback_data: "view_bank" },
     ],
     [
-      { text: "🎯 Sniper 🔒", callback_data: "view_sniper_gated" },
-      { text: "⚙️ Trading Setup 🔒", callback_data: "view_trading_setup_gated" },
+      { text: "⚡  Sniper  ·  ✦", callback_data: "view_sniper_gated" },
+      { text: "⚡  Trading Setup  ·  ✦", callback_data: "view_trading_setup_gated" },
     ],
     [
-      { text: "💼 Copy Trading 🔒", callback_data: "view_copy_trading_gated" },
-      { text: "🔥 Market Insights 🔒", callback_data: "view_market_insights_gated" },
+      { text: "◎  Copy Trading  ·  ✦", callback_data: "view_copy_trading_gated" },
+      { text: "≋  Market Insights  ·  ✦", callback_data: "view_market_insights_gated" },
     ],
     [
-      { text: "📜 History", callback_data: "view_history" },
-      { text: "👁 Watchlist", callback_data: "view_watchlist" },
+      { text: "▤  History", callback_data: "view_history" },
+      { text: "◉  Watchlist", callback_data: "view_watchlist" },
     ],
     [
-      { text: "🔔 Alerts", callback_data: "view_alerts" },
-      { text: "💎 Subscription", callback_data: "view_subscription" },
+      { text: "◎  Alerts", callback_data: "view_alerts" },
+      { text: "✦  Subscription", callback_data: "view_subscription" },
     ],
     [
-      { text: "⚙️ Settings", callback_data: "view_settings" },
+      { text: "⚙  Settings", callback_data: "view_settings" },
     ],
   ];
 

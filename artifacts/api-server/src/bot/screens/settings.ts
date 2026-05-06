@@ -7,31 +7,32 @@ export async function renderSettingsScreen(ctx: Context, state: UserState): Prom
   state.currentView = "SETTINGS_VIEW";
 
   const text =
-    `⚙️ <b>Settings</b>\n\n` +
-    `━━━━━━ ACCOUNT ━━━━━━\n` +
-    `👤 User: @${state.username ?? "unknown"}\n` +
-    `🔐 PIN: ${state.pinEnabled ? "✅ Enabled" : "❌ Disabled"}\n` +
-    `⏱ Session Timeout: ${state.sessionTimeout / 60} min\n\n` +
-    `━━━━━ TRADING ━━━━━━\n` +
-    `🔄 Auto-Refresh: ${state.autoRefresh ? "✅ ON" : "❌ OFF"}\n\n` +
-    `━━━━━ WALLET ━━━━━━━\n` +
+    `⚙  <b>Settings</b>\n\n` +
+    `◉  <b>Account</b>\n` +
+    `@${state.username ?? "unknown"}\n\n` +
+    `⎔  <b>Security</b>\n` +
+    `PIN  ·  ${state.pinEnabled ? "Enabled" : "Disabled"}\n` +
+    `Session  ·  ${state.sessionTimeout / 60} min\n\n` +
+    `⚡  <b>Trading</b>\n` +
+    `Auto-Refresh  ·  ${state.autoRefresh ? "On" : "Off"}\n\n` +
+    `⎔  <b>Wallet</b>\n` +
     `<code>${state.walletAddress}</code>`;
 
   const keyboard = [
     [
       {
-        text: state.autoRefresh ? "🔄 Auto-Refresh: ON" : "🔄 Auto-Refresh: OFF",
+        text: state.autoRefresh ? "Auto-Refresh  ·  On" : "Auto-Refresh  ·  Off",
         callback_data: "toggle_autorefresh",
       },
     ],
     [
       {
-        text: state.pinEnabled ? "🔐 Disable PIN" : "🔐 Enable PIN",
+        text: state.pinEnabled ? "⎔  Disable PIN" : "⎔  Enable PIN",
         callback_data: "toggle_pin",
       },
     ],
-    [{ text: "🔑 Export Wallet", callback_data: "export_wallet" }],
-    [{ text: "⬅ Back", callback_data: "goto_dashboard" }],
+    [{ text: "⎔  Export Wallet", callback_data: "export_wallet" }],
+    [{ text: "←  Back", callback_data: "goto_dashboard" }],
   ];
 
   const result: RenderResult = { text, keyboard, parseMode: "HTML" };
