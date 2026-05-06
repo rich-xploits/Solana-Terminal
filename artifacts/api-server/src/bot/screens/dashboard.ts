@@ -1,14 +1,16 @@
 import { Context } from "telegraf";
 import { UserState } from "../core/stateManager";
 import { renderScreen, RenderResult } from "../core/messageManager";
-import { getTokenInfo, formatPrice, formatChange, formatNumber, getSolPrice } from "../services/priceService";
+import { getTokenInfo, formatPrice, getSolPrice } from "../services/priceService";
 import { getUserHoldings } from "../services/tradeService";
+import { getActiveSubscription, formatExpiry } from "../services/subscriptionService";
 
 export async function renderDashboard(ctx: Context, state: UserState): Promise<void> {
   state.currentView = "DASHBOARD_VIEW";
 
   const solPrice = await getSolPrice();
   const holdings = await getUserHoldings(String(state.telegramId));
+  const activeSub = await getActiveSubscription(String(state.telegramId));
 
   let portfolioValue = state.balance;
   let holdingsText = "";
@@ -32,6 +34,10 @@ export async function renderDashboard(ctx: Context, state: UserState): Promise<v
   const pnlStr = `${pnlSign}${state.pnl.toFixed(4)} SOL`;
   const pnlIcon = state.pnl >= 0 ? "🟢" : "🔴";
 
+  const subLine = activeSub?.expiresAt
+    ? `💎 <b>Premium:</b> Active until ${formatExpiry(new Date(activeSub.expiresAt))}`
+    : `⚪ <b>Premium:</b> No active subscription`;
+
   const text =
     `╔════════════════════════╗\n` +
     `║  ⚡ <b>SOLANA TRADING BOT</b>  ║\n` +
@@ -41,7 +47,8 @@ export async function renderDashboard(ctx: Context, state: UserState): Promise<v
     `💰 <b>Balance:</b> ${state.balance.toFixed(6)} SOL\n` +
     `📊 <b>Portfolio:</b> ${portfolioValue.toFixed(6)} SOL\n` +
     `${pnlIcon} <b>PnL:</b> ${pnlStr}\n` +
-    `💵 <b>SOL Price:</b> ${formatPrice(solPrice)}\n\n` +
+    `💵 <b>SOL Price:</b> ${formatPrice(solPrice)}\n` +
+    `${subLine}\n\n` +
     `━━━━━━ 📈 HOLDINGS ━━━━━━${holdingsText}\n` +
     `━━━━━━━━━━━━━━━━━━━━━━━━\n` +
     `${state.autoRefresh ? "🟢 Auto-refresh ON" : "⚪ Auto-refresh OFF"}`;
@@ -57,22 +64,29 @@ export async function renderDashboard(ctx: Context, state: UserState): Promise<v
     ],
     [
       { text: "🪙 Tokens", callback_data: "view_tokens" },
-      { text: "🎯 Sniper", callback_data: "view_sniper" },
-    ],
-    [
       { text: "📋 Orders", callback_data: "view_orders" },
-      { text: "👁 Watchlist", callback_data: "view_watchlist" },
     ],
     [
       { text: "💳 Deposit Solana", callback_data: "view_deposit" },
       { text: "💸 Withdraw", callback_data: "view_bank" },
     ],
     [
-      { text: "⚙️ Trading Setup", callback_data: "view_trading_setup" },
+      { text: "🎯 Sniper 🔒", callback_data: "view_sniper_gated" },
+      { text: "⚙️ Trading Setup 🔒", callback_data: "view_trading_setup_gated" },
+    ],
+    [
+      { text: "💼 Copy Trading 🔒", callback_data: "view_copy_trading_gated" },
+      { text: "🔥 Market Insights 🔒", callback_data: "view_market_insights_gated" },
+    ],
+    [
       { text: "📜 History", callback_data: "view_history" },
+      { text: "👁 Watchlist", callback_data: "view_watchlist" },
     ],
     [
       { text: "🔔 Alerts", callback_data: "view_alerts" },
+      { text: "💎 Subscription", callback_data: "view_subscription" },
+    ],
+    [
       { text: "⚙️ Settings", callback_data: "view_settings" },
     ],
   ];

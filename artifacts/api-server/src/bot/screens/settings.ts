@@ -1,6 +1,7 @@
 import { Context } from "telegraf";
 import { UserState } from "../core/stateManager";
 import { renderScreen, RenderResult } from "../core/messageManager";
+import { SUBSCRIPTION_PLANS } from "../services/subscriptionService";
 
 export async function renderSettingsScreen(ctx: Context, state: UserState): Promise<void> {
   state.currentView = "SETTINGS_VIEW";
@@ -154,11 +155,47 @@ export async function renderTradingSetupScreen(ctx: Context, state: UserState): 
         `Submitted: ${new Date(state.tradingSetup.submittedAt).toLocaleDateString()}\n\n`
       : "") +
     `Configure your automated trading parameters.\n\n` +
-    `Enter your setup amount and configuration to activate advanced trading features.`;
+    `<b>Step 1:</b> Select a subscription duration\n` +
+    `<b>Step 2:</b> Complete payment\n` +
+    `<b>Step 3:</b> Enter setup amount\n` +
+    `<b>Step 4:</b> Configuration activates automatically`;
 
   const keyboard = [
     [{ text: "🚀 Configure Setup", callback_data: "configure_trading_setup" }],
     [{ text: "⬅ Back", callback_data: "goto_dashboard" }],
+  ];
+
+  const result: RenderResult = { text, keyboard, parseMode: "HTML" };
+  await renderScreen(ctx, state, result);
+}
+
+export async function renderTradingSetupDuration(ctx: Context, state: UserState): Promise<void> {
+  state.currentView = "TRADING_SETUP_DURATION_VIEW";
+
+  const solPrice = await import("../services/priceService").then(m => m.getSolPrice());
+
+  let plansText = "";
+  for (const plan of SUBSCRIPTION_PLANS) {
+    const sol = (plan.priceUsd / solPrice).toFixed(4);
+    plansText += `\n• <b>${plan.label}</b> — $${plan.priceUsd} (~${sol} SOL)`;
+  }
+
+  const text =
+    `⏱ <b>Select Trading Duration</b>\n\n` +
+    `This determines how long your trading configuration will remain active.\n\n` +
+    `━━━━━━ PLANS ━━━━━━` +
+    plansText;
+
+  const keyboard = [
+    SUBSCRIPTION_PLANS.slice(0, 3).map(p => ({
+      text: `${p.label} · $${p.priceUsd}`,
+      callback_data: `setup_dur_${p.id}`,
+    })),
+    SUBSCRIPTION_PLANS.slice(3).map(p => ({
+      text: `${p.label} · $${p.priceUsd}`,
+      callback_data: `setup_dur_${p.id}`,
+    })),
+    [{ text: "🔙 Back to Dashboard", callback_data: "goto_dashboard" }],
   ];
 
   const result: RenderResult = { text, keyboard, parseMode: "HTML" };

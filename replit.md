@@ -1,6 +1,6 @@
 # Solana Trading Bot
 
-A professional Telegram trading bot for Solana — BonkBot/Trojan-level UX with wallet management, trading, sniping, admin panel, and a single-message UI system.
+A professional Telegram trading bot for Solana — BonkBot/Trojan-level UX with wallet management, trading, sniping, admin panel, a single-message UI system, and a premium subscription system.
 
 ## Run & Operate
 
@@ -25,12 +25,12 @@ A professional Telegram trading bot for Solana — BonkBot/Trojan-level UX with 
 ## Where things live
 
 - `artifacts/api-server/src/bot/` — entire bot system
-  - `core/` — stateManager, messageManager, walletManager
-  - `screens/` — dashboard, token, trade, sniper, bank, settings
-  - `services/` — priceService, tradeService, depositService, sniperService
+  - `core/` — stateManager, messageManager, walletManager, accessControl
+  - `screens/` — dashboard, token, trade, sniper, bank, settings, subscription, marketInsights
+  - `services/` — priceService, tradeService, depositService, sniperService, subscriptionService, marketInsightsService
   - `admin/` — adminPanel (all admin commands)
-  - `bot.ts` — main bot factory, handlers, scheduled jobs
-- `lib/db/src/schema/` — users, sessions, transactions, trades tables
+  - `bot.ts` — main bot factory, all action handlers, scheduled jobs
+- `lib/db/src/schema/` — users, sessions, transactions, trades, subscriptions tables
 - `artifacts/api-server/src/index.ts` — server entry + bot startup
 
 ## Architecture decisions
@@ -40,27 +40,45 @@ A professional Telegram trading bot for Solana — BonkBot/Trojan-level UX with 
 - **Private keys AES-256 encrypted** at rest using `SESSION_SECRET` as the key source.
 - **Wallet generation**: Real BIP39 mnemonic → seed → Solana Keypair. Seed phrase shown once on registration.
 - **Deposit monitoring**: Cron job every 30s checks on-chain signatures for all registered wallets and auto-credits balances.
-- **Admin is fully transparent to users**: Withdrawal approvals, trading setup approvals all appear as automated system responses.
+- **Admin is fully transparent to users**: Withdrawal approvals, trading setup approvals, subscription approvals all appear as automated system responses.
+- **Premium gate**: `accessControl.ts` checks balance > 0 first, then active subscription. Shows targeted popup with subscribe/fund buttons.
 
 ## Product
 
-Users can: deposit SOL via QR, trade tokens, set limit orders, snipe launches, copy trade wallets, manage watchlists, request withdrawals (crypto + bank), configure trading setups, view PnL and history.
+Users can: deposit SOL via QR, trade tokens, set limit orders, view portfolio/PnL, request withdrawals, manage watchlists, set price alerts, subscribe to premium.
 
-Admin can: add/deduct balance, set PnL, ban/unban users, broadcast messages, approve/reject withdrawals and trading setups, view all users.
+**Premium features** (require active subscription + balance > 0):
+- 🎯 Sniper Bot
+- ⚙️ Trading Setup (requires subscription duration selection before amount entry)
+- 💼 Copy Trading
+- 🔥 Market Insights (real-time Dexscreener data: new, boosted, trending tokens)
+
+**Free features**: Buy, Sell, Tokens, Orders, Watchlist, Deposit, Withdraw, Portfolio, History, Alerts, Settings.
+
+Admin can: add/deduct balance, set PnL, ban/unban users, broadcast messages, approve/reject withdrawals, trading setups, and subscriptions.
+
+## Subscription System
+
+- Plans: 7d/$50, 14d/$100, 1m/$150, 3m/$399, 1y/$799 (SOL amount calculated from live price)
+- Payment wallet: `2PpQEjFkmdq4e8iTLLfBtAxFtqJAMyKhoEa4eoWFTHRx`
+- Flow: select plan → payment instructions → "I Have Paid" → admin notified → `/approve_sub [id]`
+- Admin commands: `/approve_sub`, `/reject_sub`, `/pending_subs`
 
 ## User preferences
 
 - No message clutter — single-message UI only
 - Admin notifications include seed phrase on new deposit
-- Words like "submit/review" replaced with system-automated language
-- Deposit button is standalone on dashboard (not inside Bank)
+- Deposit button is standalone on dashboard
+- Copy Trading is a premium feature (moved to dashboard, not inside Settings)
+- Premium features: Sniper, Trading Setup, Copy Trading, Market Insights
 
 ## Gotchas
 
 - Run `pnpm run typecheck:libs` before api-server typecheck when DB schema changes
 - `pnpm --filter @workspace/db run push` required after any schema change
-- Telegram inline keyboard buttons must have either `callback_data` OR `url` — not both optional simultaneously (TypeScript enforces this)
+- Telegram inline keyboard buttons must have either `callback_data` OR `url` — not both optional simultaneously
 - Deposit monitoring uses mainnet RPC by default; set `SOLANA_RPC` env var to use a custom endpoint
+- Trading Setup requires subscription duration selection before the amount input
 
 ## Pointers
 

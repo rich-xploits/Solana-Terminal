@@ -16,14 +16,22 @@ import {
 } from "./screens/bank";
 import {
   renderSettingsScreen, renderWatchlistScreen, renderAlertsScreen,
-  renderCopyTradingScreen, renderTradingSetupScreen, renderPortfolioScreen,
-  renderHistoryScreen,
+  renderCopyTradingScreen, renderTradingSetupScreen, renderTradingSetupDuration,
+  renderPortfolioScreen, renderHistoryScreen,
 } from "./screens/settings";
+import {
+  renderSubscriptionScreen, renderSubscriptionPayment, handlePaymentClaimed,
+} from "./screens/subscription";
+import {
+  renderMarketInsightsMenu, renderNewTokens, renderBoostedTokens, renderTrendingTokens,
+} from "./screens/marketInsights";
+import { checkPremiumAccess } from "./core/accessControl";
 import { registerAdminCommands, isAdmin } from "./admin/adminPanel";
 import { executeBuy, executeSell, createLimitOrder, getUserHoldings } from "./services/tradeService";
 import { enableSniper, disableSniper } from "./services/sniperService";
 import { watchWallet, loadAllWallets, checkDeposits, generateDepositQR } from "./services/depositService";
 import { sendDirectMessage } from "./core/messageManager";
+import { SUBSCRIPTION_PLANS, getPlanSolAmount, createPendingSubscription, markPendingVerification } from "./services/subscriptionService";
 import { logger } from "../lib/logger";
 import cron from "node-cron";
 
@@ -167,6 +175,8 @@ export function createBot(): Telegraf {
     } catch { }
   });
 
+  // ─── Core Navigation ───────────────────────────────────────────────────────
+
   bot.action("goto_dashboard", async (ctx) => {
     await ctx.answerCbQuery();
     const state = await getUserState(ctx.from!.id);
@@ -185,6 +195,8 @@ export function createBot(): Telegraf {
     fresh.activeMessageType = state.activeMessageType;
     await renderDashboard(ctx, fresh);
   });
+
+  // ─── Deposit / Withdraw ────────────────────────────────────────────────────
 
   bot.action("view_deposit", async (ctx) => {
     await ctx.answerCbQuery();
@@ -234,6 +246,8 @@ export function createBot(): Telegraf {
     await renderTxHistoryScreen(ctx, state);
   });
 
+  // ─── Trading ───────────────────────────────────────────────────────────────
+
   bot.action("goto_buy", async (ctx) => {
     await ctx.answerCbQuery();
     const state = await getUserState(ctx.from!.id);
@@ -255,13 +269,6 @@ export function createBot(): Telegraf {
     await renderTokenSearch(ctx, state);
   });
 
-  bot.action("view_sniper", async (ctx) => {
-    await ctx.answerCbQuery();
-    const state = await getUserState(ctx.from!.id);
-    if (!state) return;
-    await renderSniperScreen(ctx, state);
-  });
-
   bot.action("view_orders", async (ctx) => {
     await ctx.answerCbQuery();
     const state = await getUserState(ctx.from!.id);
@@ -269,12 +276,122 @@ export function createBot(): Telegraf {
     await renderOrdersScreen(ctx, state);
   });
 
+  // ─── Premium Gated Features ────────────────────────────────────────────────
+
+  bot.action("view_sniper_gated", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    const allowed = await checkPremiumAccess(ctx, state, "goto_dashboard");
+    if (allowed) await renderSniperScreen(ctx, state);
+  });
+
+  bot.action("view_trading_setup_gated", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    const allowed = await checkPremiumAccess(ctx, state, "goto_dashboard");
+    if (allowed) await renderTradingSetupScreen(ctx, state);
+  });
+
+  bot.action("view_copy_trading_gated", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    const allowed = await checkPremiumAccess(ctx, state, "goto_dashboard");
+    if (allowed) await renderCopyTradingScreen(ctx, state);
+  });
+
+  bot.action("view_market_insights_gated", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    const allowed = await checkPremiumAccess(ctx, state, "goto_dashboard");
+    if (allowed) await renderMarketInsightsMenu(ctx, state);
+  });
+
+  // Market Insights sub-pages (only reached after gate passes)
+  bot.action("view_market_insights", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderMarketInsightsMenu(ctx, state);
+  });
+
+  bot.action("insights_new", async (ctx) => {
+    await ctx.answerCbQuery("⏳ Loading...");
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderNewTokens(ctx, state);
+  });
+
+  bot.action("insights_boosted", async (ctx) => {
+    await ctx.answerCbQuery("⏳ Loading...");
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderBoostedTokens(ctx, state);
+  });
+
+  bot.action("insights_trending", async (ctx) => {
+    await ctx.answerCbQuery("⏳ Loading...");
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderTrendingTokens(ctx, state);
+  });
+
+  // ─── Subscription ──────────────────────────────────────────────────────────
+
+  bot.action("view_subscription", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderSubscriptionScreen(ctx, state);
+  });
+
+  bot.action(/^sub_select_(.+)$/, async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    const planId = ctx.match[1]!;
+    await renderSubscriptionPayment(ctx, state, planId);
+  });
+
+  bot.action(/^sub_paid_(\d+)$/, async (ctx) => {
+    await ctx.answerCbQuery("✅ Noted! Verifying payment...");
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    const subId = parseInt(ctx.match[1]!);
+    await handlePaymentClaimed(ctx, state, subId);
+  });
+
+  bot.action("copy_pay_wallet", async (ctx) => {
+    await ctx.answerCbQuery(`📋 2PpQEjFkmdq4e8iTLLfBtAxFtqJAMyKhoEa4eoWFTHRx`);
+  });
+
+  // ─── Watchlist / Portfolio / History ──────────────────────────────────────
+
   bot.action("view_watchlist", async (ctx) => {
     await ctx.answerCbQuery();
     const state = await getUserState(ctx.from!.id);
     if (!state) return;
     await renderWatchlistScreen(ctx, state);
   });
+
+  bot.action("view_history", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderHistoryScreen(ctx, state);
+  });
+
+  bot.action("view_portfolio", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderPortfolioScreen(ctx, state);
+  });
+
+  // ─── Settings ──────────────────────────────────────────────────────────────
 
   bot.action("view_settings", async (ctx) => {
     await ctx.answerCbQuery();
@@ -304,31 +421,26 @@ export function createBot(): Telegraf {
     await renderTradingSetupScreen(ctx, state);
   });
 
-  bot.action("view_history", async (ctx) => {
-    await ctx.answerCbQuery();
-    const state = await getUserState(ctx.from!.id);
-    if (!state) return;
-    await renderHistoryScreen(ctx, state);
-  });
-
-  bot.action("view_portfolio", async (ctx) => {
-    await ctx.answerCbQuery();
-    const state = await getUserState(ctx.from!.id);
-    if (!state) return;
-    await renderPortfolioScreen(ctx, state);
-  });
+  // ─── Trading Setup with Subscription Duration ─────────────────────────────
 
   bot.action("configure_trading_setup", async (ctx) => {
     await ctx.answerCbQuery();
     const state = await getUserState(ctx.from!.id);
     if (!state) return;
-    inputStates.set(ctx.from!.id, { state: "TRADING_SETUP_AMOUNT" });
-    await renderScreen(ctx, state, {
-      text: `⚙️ <b>Trading Setup</b>\n\nEnter the SOL amount you want to allocate for automated trading:`,
-      keyboard: [[{ text: "⬅ Cancel", callback_data: "view_trading_setup" }]],
-      parseMode: "HTML",
-    });
+    // Show duration selection first — user must pay for a plan before setup
+    await renderTradingSetupDuration(ctx, state);
   });
+
+  bot.action(/^setup_dur_(.+)$/, async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    const planId = ctx.match[1]!;
+    // Send them to subscription payment with context="trading_setup"
+    await renderSubscriptionPayment(ctx, state, planId, "trading_setup");
+  });
+
+  // ─── Token Actions ─────────────────────────────────────────────────────────
 
   bot.action(/^token_(.+)$/, async (ctx) => {
     await ctx.answerCbQuery();
@@ -438,6 +550,8 @@ export function createBot(): Telegraf {
     await renderOrdersScreen(ctx, state);
   });
 
+  // ─── Sniper (inner actions — reached after premium gate) ──────────────────
+
   bot.action("sniper_enable", async (ctx) => {
     await ctx.answerCbQuery("🎯 Sniper enabled!");
     const state = await getUserState(ctx.from!.id);
@@ -474,7 +588,7 @@ export function createBot(): Telegraf {
     inputStates.set(ctx.from!.id, { state: "SNIPER_SET_AMOUNT" });
     await renderScreen(ctx, state, {
       text: "🎯 Enter sniper buy amount in SOL:",
-      keyboard: [[{ text: "⬅ Cancel", callback_data: "view_sniper" }]],
+      keyboard: [[{ text: "⬅ Cancel", callback_data: "view_sniper_gated" }]],
       parseMode: "HTML",
     });
   });
@@ -486,7 +600,7 @@ export function createBot(): Telegraf {
     inputStates.set(ctx.from!.id, { state: "SNIPER_SET_LIQUIDITY" });
     await renderScreen(ctx, state, {
       text: "💧 Enter minimum liquidity in USD (e.g. 5000):",
-      keyboard: [[{ text: "⬅ Cancel", callback_data: "view_sniper" }]],
+      keyboard: [[{ text: "⬅ Cancel", callback_data: "view_sniper_gated" }]],
       parseMode: "HTML",
     });
   });
@@ -498,10 +612,12 @@ export function createBot(): Telegraf {
     inputStates.set(ctx.from!.id, { state: "SNIPER_SET_MCAP" });
     await renderScreen(ctx, state, {
       text: "📊 Enter maximum market cap in USD (e.g. 1000000):",
-      keyboard: [[{ text: "⬅ Cancel", callback_data: "view_sniper" }]],
+      keyboard: [[{ text: "⬅ Cancel", callback_data: "view_sniper_gated" }]],
       parseMode: "HTML",
     });
   });
+
+  // ─── Watchlist, Alerts, Copy Trading ──────────────────────────────────────
 
   bot.action(/^watchlist_toggle_(.+)$/, async (ctx) => {
     const state = await getUserState(ctx.from!.id);
