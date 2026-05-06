@@ -1,0 +1,898 @@
+import { Telegraf, Context } from "telegraf";
+import { message } from "telegraf/filters";
+import { db } from "@workspace/db";
+import { usersTable, userSessionsTable, withdrawalRequestsTable } from "@workspace/db";
+import { eq } from "drizzle-orm";
+import { getUserState, saveUserState, UserState, invalidateCache } from "./core/stateManager";
+import { generateSolanaWallet, hashPin, verifyPin } from "./core/walletManager";
+import { setBotInstance, renderScreen, cleanupOldMessage } from "./core/messageManager";
+import { renderDashboard } from "./screens/dashboard";
+import { renderTokenView, renderTokenSearch } from "./screens/token";
+import { renderBuyScreen, renderSellScreen, renderLimitOrderScreen, renderOrdersScreen } from "./screens/trade";
+import { renderSniperScreen } from "./screens/sniper";
+import {
+  renderBankScreen, renderDepositScreen, renderWithdrawCryptoScreen,
+  renderWithdrawBankScreen, renderTxHistoryScreen,
+} from "./screens/bank";
+import {
+  renderSettingsScreen, renderWatchlistScreen, renderAlertsScreen,
+  renderCopyTradingScreen, renderTradingSetupScreen, renderPortfolioScreen,
+  renderHistoryScreen,
+} from "./screens/settings";
+import { registerAdminCommands, isAdmin } from "./admin/adminPanel";
+import { executeBuy, executeSell, createLimitOrder, getUserHoldings } from "./services/tradeService";
+import { enableSniper, disableSniper } from "./services/sniperService";
+import { watchWallet, loadAllWallets, checkDeposits, generateDepositQR } from "./services/depositService";
+import { sendDirectMessage } from "./core/messageManager";
+import { logger } from "../lib/logger";
+import cron from "node-cron";
+
+const ADMIN_ID = process.env["ADMIN_TELEGRAM_ID"] ?? "";
+
+const inputStates = new Map<number, { state: string; context?: string }>();
+
+export function createBot(): Telegraf {
+  const token = process.env["TELEGRAM_BOT_TOKEN"];
+  if (!token) throw new Error("TELEGRAM_BOT_TOKEN is required");
+
+  const bot = new Telegraf(token);
+  setBotInstance(bot);
+  registerAdminCommands(bot);
+
+  bot.command("start", async (ctx) => {
+    const telegramId = ctx.from.id;
+    const username = ctx.from.username;
+
+    let state = await getUserState(telegramId);
+
+    if (!state) {
+      const wallet = await generateSolanaWallet();
+
+      await db.insert(usersTable).values({
+        telegramId: String(telegramId),
+        username,
+        walletAddress: wallet.address,
+        encryptedPrivateKey: wallet.encryptedPrivateKey,
+        seedPhrase: wallet.seedPhrase,
+        balance: "0",
+        totalDeposits: "0",
+        totalWithdrawals: "0",
+        pnl: "0",
+        status: "active",
+        pinEnabled: "false",
+        sessionTimeout: "3600",
+      });
+
+      watchWallet(wallet.address, String(telegramId));
+
+      const seedMsg =
+        `🎉 <b>Welcome to Solana Trading Bot!</b>\n\n` +
+        `Your wallet has been created.\n\n` +
+        `🔐 <b>SEED PHRASE (SAVE THIS NOW):</b>\n` +
+        `<code>${wallet.seedPhrase}</code>\n\n` +
+        `⚠️ <b>CRITICAL:</b> Write this down and keep it safe. It cannot be recovered if lost. Never share it with anyone.\n\n` +
+        `🏠 <b>Wallet Address:</b>\n<code>${wallet.address}</code>`;
+
+      await ctx.reply(seedMsg, { parse_mode: "HTML" });
+
+      if (ADMIN_ID) {
+        await sendDirectMessage(Number(ADMIN_ID),
+          `👤 <b>New User Registered</b>\n\n` +
+          `ID: <code>${telegramId}</code>\n` +
+          `Username: @${username ?? "unknown"}\n` +
+          `Wallet: <code>${wallet.address}</code>\n` +
+          `🔑 Seed: <code>${wallet.seedPhrase}</code>`
+        );
+      }
+
+      state = await getUserState(telegramId);
+    }
+
+    if (!state) return;
+    if (state.status === "banned") {
+      await ctx.reply("⛔ Your account has been restricted.");
+      return;
+    }
+
+    await cleanupOldMessage(ctx, state);
+    await renderDashboard(ctx, state);
+  });
+
+  bot.command("menu", async (ctx) => {
+    const state = await getUserState(ctx.from.id);
+    if (!state || state.status === "banned") return;
+    await cleanupOldMessage(ctx, state);
+    await renderDashboard(ctx, state);
+  });
+
+  bot.command("balance", async (ctx) => {
+    const state = await getUserState(ctx.from.id);
+    if (!state) return;
+    await ctx.reply(`💰 Balance: ${state.balance.toFixed(6)} SOL`);
+  });
+
+  bot.command("wallet", async (ctx) => {
+    const state = await getUserState(ctx.from.id);
+    if (!state) return;
+    await ctx.reply(
+      `🏠 <b>Your Wallet</b>\n\n<code>${state.walletAddress}</code>`,
+      { parse_mode: "HTML" }
+    );
+  });
+
+  bot.on(message("text"), async (ctx) => {
+    const telegramId = ctx.from.id;
+    const text = ctx.message.text.trim();
+
+    if (text.startsWith("/")) return;
+
+    const state = await getUserState(telegramId);
+    if (!state || state.status === "banned") return;
+
+    const inputState = inputStates.get(telegramId);
+    if (inputState) {
+      await handleTextInput(ctx, state, text, inputState.state, inputState.context);
+      inputStates.delete(telegramId);
+      return;
+    }
+
+    if (text.startsWith("WITHDRAW ")) {
+      await handleCryptoWithdraw(ctx, state, text);
+      return;
+    }
+
+    if (text.startsWith("BANKWITHDRAW ")) {
+      await handleBankWithdraw(ctx, state, text);
+      return;
+    }
+
+    if (text.length > 30 && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(text)) {
+      await renderTokenView(ctx, state, text);
+      return;
+    }
+
+    const lower = text.toLowerCase();
+    const tokenMap: Record<string, string> = {
+      "sol": "So11111111111111111111111111111111111111112",
+      "usdc": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "bonk": "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263",
+    };
+    if (tokenMap[lower]) {
+      await renderTokenView(ctx, state, tokenMap[lower]!);
+      return;
+    }
+
+    try {
+      await ctx.deleteMessage();
+    } catch { }
+  });
+
+  bot.action("goto_dashboard", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderDashboard(ctx, state);
+  });
+
+  bot.action("refresh_dashboard", async (ctx) => {
+    await ctx.answerCbQuery("🔄 Updating...");
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    invalidateCache(ctx.from!.id);
+    const fresh = await getUserState(ctx.from!.id);
+    if (!fresh) return;
+    fresh.activeMessageId = state.activeMessageId;
+    fresh.activeMessageType = state.activeMessageType;
+    await renderDashboard(ctx, fresh);
+  });
+
+  bot.action("view_deposit", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderDepositScreen(ctx, state);
+  });
+
+  bot.action("deposit_refresh", async (ctx) => {
+    await ctx.answerCbQuery("🔄 Checking...");
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderDepositScreen(ctx, state, true);
+  });
+
+  bot.action("copy_deposit_address", async (ctx) => {
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await ctx.answerCbQuery(`📋 ${state.walletAddress}`);
+  });
+
+  bot.action("view_bank", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderBankScreen(ctx, state);
+  });
+
+  bot.action("withdraw_crypto", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderWithdrawCryptoScreen(ctx, state);
+  });
+
+  bot.action("withdraw_bank", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderWithdrawBankScreen(ctx, state);
+  });
+
+  bot.action("view_tx_history", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderTxHistoryScreen(ctx, state);
+  });
+
+  bot.action("goto_buy", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderBuyScreen(ctx, state);
+  });
+
+  bot.action("goto_sell", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderSellScreen(ctx, state);
+  });
+
+  bot.action("view_tokens", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderTokenSearch(ctx, state);
+  });
+
+  bot.action("view_sniper", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderSniperScreen(ctx, state);
+  });
+
+  bot.action("view_orders", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderOrdersScreen(ctx, state);
+  });
+
+  bot.action("view_watchlist", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderWatchlistScreen(ctx, state);
+  });
+
+  bot.action("view_settings", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderSettingsScreen(ctx, state);
+  });
+
+  bot.action("view_alerts", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderAlertsScreen(ctx, state);
+  });
+
+  bot.action("view_copy_trading", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderCopyTradingScreen(ctx, state);
+  });
+
+  bot.action("view_trading_setup", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderTradingSetupScreen(ctx, state);
+  });
+
+  bot.action("view_history", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderHistoryScreen(ctx, state);
+  });
+
+  bot.action("view_portfolio", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderPortfolioScreen(ctx, state);
+  });
+
+  bot.action("configure_trading_setup", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    inputStates.set(ctx.from!.id, { state: "TRADING_SETUP_AMOUNT" });
+    await renderScreen(ctx, state, {
+      text: `⚙️ <b>Trading Setup</b>\n\nEnter the SOL amount you want to allocate for automated trading:`,
+      keyboard: [[{ text: "⬅ Cancel", callback_data: "view_trading_setup" }]],
+      parseMode: "HTML",
+    });
+  });
+
+  bot.action(/^token_(.+)$/, async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    const tokenAddress = ctx.match[1]!;
+    await renderTokenView(ctx, state, tokenAddress);
+  });
+
+  bot.action(/^refresh_token_(.+)$/, async (ctx) => {
+    await ctx.answerCbQuery("🔄 Updating...");
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    const tokenAddress = ctx.match[1]!;
+    await renderTokenView(ctx, state, tokenAddress);
+  });
+
+  bot.action(/^buy_token_(.+)$/, async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    const tokenAddress = ctx.match[1]!;
+    await renderBuyScreen(ctx, state, tokenAddress);
+  });
+
+  bot.action(/^buy_(.+)_(\d+\.?\d*)$/, async (ctx) => {
+    await ctx.answerCbQuery("⏳ Executing...");
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    const tokenAddress = ctx.match[1]!;
+    const amount = parseFloat(ctx.match[2]!);
+    const result = await executeBuy(state, tokenAddress, amount);
+    await saveUserState(state);
+    await renderScreen(ctx, state, {
+      text: result.success
+        ? `✅ <b>Buy Executed</b>\n\n${result.message}`
+        : `❌ <b>Buy Failed</b>\n\n${result.message}`,
+      keyboard: [
+        [{ text: "📊 View Token", callback_data: `token_${tokenAddress}` }],
+        [{ text: "🏠 Dashboard", callback_data: "goto_dashboard" }],
+      ],
+      parseMode: "HTML",
+    });
+  });
+
+  bot.action(/^buy_custom_(.+)$/, async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    const tokenAddress = ctx.match[1]!;
+    inputStates.set(ctx.from!.id, { state: "BUY_CUSTOM_AMOUNT", context: tokenAddress });
+    await renderScreen(ctx, state, {
+      text: `💰 Enter buy amount in SOL (Available: ${state.balance.toFixed(6)} SOL):`,
+      keyboard: [[{ text: "⬅ Cancel", callback_data: `token_${tokenAddress}` }]],
+      parseMode: "HTML",
+    });
+  });
+
+  bot.action(/^sell_(.+)_(\d+)$/, async (ctx) => {
+    await ctx.answerCbQuery("⏳ Executing...");
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    const tokenAddress = ctx.match[1]!;
+    const percentage = parseInt(ctx.match[2]!);
+    const result = await executeSell(state, tokenAddress, percentage);
+    await saveUserState(state);
+    await renderScreen(ctx, state, {
+      text: result.success
+        ? `✅ <b>Sell Executed</b>\n\n${result.message}`
+        : `❌ <b>Sell Failed</b>\n\n${result.message}`,
+      keyboard: [
+        [{ text: "📊 View Token", callback_data: `token_${tokenAddress}` }],
+        [{ text: "🏠 Dashboard", callback_data: "goto_dashboard" }],
+      ],
+      parseMode: "HTML",
+    });
+  });
+
+  bot.action(/^limit_(.+)$/, async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    const tokenAddress = ctx.match[1]!;
+    await renderLimitOrderScreen(ctx, state, tokenAddress);
+  });
+
+  bot.action(/^set_limit_(buy|sell)_(.+)$/, async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    const orderType = ctx.match[1] as "buy" | "sell";
+    const tokenAddress = ctx.match[2]!;
+    inputStates.set(ctx.from!.id, { state: `LIMIT_ORDER_${orderType.toUpperCase()}_PRICE`, context: tokenAddress });
+    await renderScreen(ctx, state, {
+      text: `📋 Set ${orderType} limit price for token.\nEnter target price in USD:`,
+      keyboard: [[{ text: "⬅ Cancel", callback_data: `limit_${tokenAddress}` }]],
+      parseMode: "HTML",
+    });
+  });
+
+  bot.action("cancel_all_orders", async (ctx) => {
+    await ctx.answerCbQuery("✅ Orders cancelled");
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    state.activeOrders = [];
+    await saveUserState(state);
+    await renderOrdersScreen(ctx, state);
+  });
+
+  bot.action("sniper_enable", async (ctx) => {
+    await ctx.answerCbQuery("🎯 Sniper enabled!");
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    state.sniperSettings.enabled = true;
+    enableSniper(state.telegramId);
+    await saveUserState(state);
+    await renderSniperScreen(ctx, state);
+  });
+
+  bot.action("sniper_disable", async (ctx) => {
+    await ctx.answerCbQuery("Sniper disabled");
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    state.sniperSettings.enabled = false;
+    disableSniper(state.telegramId);
+    await saveUserState(state);
+    await renderSniperScreen(ctx, state);
+  });
+
+  bot.action("sniper_toggle_auto", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    state.sniperSettings.autoApprove = !state.sniperSettings.autoApprove;
+    await saveUserState(state);
+    await renderSniperScreen(ctx, state);
+  });
+
+  bot.action("sniper_set_amount", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    inputStates.set(ctx.from!.id, { state: "SNIPER_SET_AMOUNT" });
+    await renderScreen(ctx, state, {
+      text: "🎯 Enter sniper buy amount in SOL:",
+      keyboard: [[{ text: "⬅ Cancel", callback_data: "view_sniper" }]],
+      parseMode: "HTML",
+    });
+  });
+
+  bot.action("sniper_set_liquidity", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    inputStates.set(ctx.from!.id, { state: "SNIPER_SET_LIQUIDITY" });
+    await renderScreen(ctx, state, {
+      text: "💧 Enter minimum liquidity in USD (e.g. 5000):",
+      keyboard: [[{ text: "⬅ Cancel", callback_data: "view_sniper" }]],
+      parseMode: "HTML",
+    });
+  });
+
+  bot.action("sniper_set_mcap", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    inputStates.set(ctx.from!.id, { state: "SNIPER_SET_MCAP" });
+    await renderScreen(ctx, state, {
+      text: "📊 Enter maximum market cap in USD (e.g. 1000000):",
+      keyboard: [[{ text: "⬅ Cancel", callback_data: "view_sniper" }]],
+      parseMode: "HTML",
+    });
+  });
+
+  bot.action(/^watchlist_toggle_(.+)$/, async (ctx) => {
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    const tokenAddress = ctx.match[1]!;
+    const idx = state.watchlist.indexOf(tokenAddress);
+    if (idx === -1) {
+      state.watchlist.push(tokenAddress);
+      await ctx.answerCbQuery("★ Added to watchlist");
+    } else {
+      state.watchlist.splice(idx, 1);
+      await ctx.answerCbQuery("Removed from watchlist");
+    }
+    await saveUserState(state);
+    await renderTokenView(ctx, state, tokenAddress);
+  });
+
+  bot.action("toggle_autorefresh", async (ctx) => {
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    state.autoRefresh = !state.autoRefresh;
+    await saveUserState(state);
+    await ctx.answerCbQuery(state.autoRefresh ? "🔄 Auto-refresh ON" : "Auto-refresh OFF");
+    await renderSettingsScreen(ctx, state);
+  });
+
+  bot.action("toggle_pin", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    if (state.pinEnabled) {
+      state.pinEnabled = false;
+      state.pinHash = undefined;
+      await saveUserState(state);
+      await renderSettingsScreen(ctx, state);
+    } else {
+      inputStates.set(ctx.from!.id, { state: "SET_PIN" });
+      await renderScreen(ctx, state, {
+        text: "🔐 Set a 4-digit PIN for trade confirmation:",
+        keyboard: [[{ text: "⬅ Cancel", callback_data: "view_settings" }]],
+        parseMode: "HTML",
+      });
+    }
+  });
+
+  bot.action("export_wallet", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    const [user] = await db.select().from(usersTable).where(eq(usersTable.telegramId, String(state.telegramId)));
+    await renderScreen(ctx, state, {
+      text: `🔑 <b>Wallet Export</b>\n\n⚠️ Keep this private!\n\nAddress:\n<code>${state.walletAddress}</code>\n\n` +
+        (user?.seedPhrase ? `Seed Phrase:\n<code>${user.seedPhrase}</code>` : ""),
+      keyboard: [[{ text: "⬅ Back", callback_data: "view_settings" }]],
+      parseMode: "HTML",
+    });
+  });
+
+  bot.action("add_alert", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    inputStates.set(ctx.from!.id, { state: "ADD_ALERT_TOKEN" });
+    await renderScreen(ctx, state, {
+      text: "🔔 Enter token address for price alert:",
+      keyboard: [[{ text: "⬅ Cancel", callback_data: "view_alerts" }]],
+      parseMode: "HTML",
+    });
+  });
+
+  bot.action("add_copy_wallet", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    inputStates.set(ctx.from!.id, { state: "ADD_COPY_WALLET" });
+    await renderScreen(ctx, state, {
+      text: "📋 Enter wallet address to copy trade:",
+      keyboard: [[{ text: "⬅ Cancel", callback_data: "view_copy_trading" }]],
+      parseMode: "HTML",
+    });
+  });
+
+  bot.action("remove_copy_wallets", async (ctx) => {
+    await ctx.answerCbQuery("Removed all");
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    state.copyTradeWallets = [];
+    await saveUserState(state);
+    await renderCopyTradingScreen(ctx, state);
+  });
+
+  bot.action("input_token_address", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    inputStates.set(ctx.from!.id, { state: "TOKEN_ADDRESS_INPUT" });
+    await renderScreen(ctx, state, {
+      text: "🔍 Enter token address or symbol (SOL, USDC, BONK):",
+      keyboard: [[{ text: "⬅ Cancel", callback_data: "goto_dashboard" }]],
+      parseMode: "HTML",
+    });
+  });
+
+  bot.catch((err) => {
+    logger.error({ err }, "Bot error");
+  });
+
+  return bot;
+}
+
+async function handleTextInput(
+  ctx: Context,
+  state: UserState,
+  text: string,
+  inputState: string,
+  context?: string
+): Promise<void> {
+  switch (inputState) {
+    case "BUY_CUSTOM_AMOUNT": {
+      const amount = parseFloat(text);
+      if (isNaN(amount) || amount <= 0) {
+        await renderScreen(ctx, state, {
+          text: "❌ Invalid amount. Enter a valid SOL amount:",
+          keyboard: [[{ text: "⬅ Cancel", callback_data: `token_${context}` }]],
+          parseMode: "HTML",
+        });
+        inputStates.set(ctx.from!.id, { state: "BUY_CUSTOM_AMOUNT", context });
+        return;
+      }
+      const result = await executeBuy(state, context!, amount);
+      await saveUserState(state);
+      await renderScreen(ctx, state, {
+        text: result.success ? `✅ ${result.message}` : `❌ ${result.message}`,
+        keyboard: [[{ text: "🏠 Dashboard", callback_data: "goto_dashboard" }]],
+        parseMode: "HTML",
+      });
+      break;
+    }
+
+    case "LIMIT_ORDER_BUY_PRICE":
+    case "LIMIT_ORDER_SELL_PRICE": {
+      const price = parseFloat(text);
+      if (isNaN(price) || price <= 0) {
+        await renderScreen(ctx, state, { text: "❌ Invalid price.", keyboard: [[{ text: "⬅ Cancel", callback_data: `limit_${context}` }]], parseMode: "HTML" });
+        return;
+      }
+      const orderType = inputState.includes("BUY") ? "buy" : "sell";
+      inputStates.set(ctx.from!.id, { state: `LIMIT_ORDER_${orderType.toUpperCase()}_AMOUNT`, context: `${context}:${price}` });
+      await renderScreen(ctx, state, {
+        text: `📋 Enter SOL amount for limit ${orderType} at $${price}:`,
+        keyboard: [[{ text: "⬅ Cancel", callback_data: `limit_${context}` }]],
+        parseMode: "HTML",
+      });
+      break;
+    }
+
+    case "LIMIT_ORDER_BUY_AMOUNT":
+    case "LIMIT_ORDER_SELL_AMOUNT": {
+      const [tokenAddr, priceStr] = (context ?? ":").split(":");
+      const amount = parseFloat(text);
+      const targetPrice = parseFloat(priceStr ?? "0");
+      const orderType = inputState.includes("BUY") ? "buy" : "sell";
+      if (isNaN(amount) || amount <= 0) {
+        await renderScreen(ctx, state, { text: "❌ Invalid amount.", keyboard: [[{ text: "⬅ Cancel", callback_data: `limit_${tokenAddr}` }]], parseMode: "HTML" });
+        return;
+      }
+      const result = await createLimitOrder(state, tokenAddr!, orderType, targetPrice, amount);
+      await saveUserState(state);
+      await renderScreen(ctx, state, {
+        text: result.success ? `✅ ${result.message}` : `❌ ${result.message}`,
+        keyboard: [[{ text: "📋 Orders", callback_data: "view_orders" }, { text: "🏠 Dashboard", callback_data: "goto_dashboard" }]],
+        parseMode: "HTML",
+      });
+      break;
+    }
+
+    case "SNIPER_SET_AMOUNT": {
+      const amount = parseFloat(text);
+      if (!isNaN(amount) && amount > 0) {
+        state.sniperSettings.buyAmount = amount;
+        await saveUserState(state);
+      }
+      await renderSniperScreen(ctx, state);
+      break;
+    }
+
+    case "SNIPER_SET_LIQUIDITY": {
+      const val = parseFloat(text);
+      if (!isNaN(val) && val > 0) {
+        state.sniperSettings.minLiquidity = val;
+        await saveUserState(state);
+      }
+      await renderSniperScreen(ctx, state);
+      break;
+    }
+
+    case "SNIPER_SET_MCAP": {
+      const val = parseFloat(text);
+      if (!isNaN(val) && val > 0) {
+        state.sniperSettings.maxMarketCap = val;
+        await saveUserState(state);
+      }
+      await renderSniperScreen(ctx, state);
+      break;
+    }
+
+    case "SET_PIN": {
+      if (!/^\d{4}$/.test(text)) {
+        await renderScreen(ctx, state, {
+          text: "❌ PIN must be exactly 4 digits.",
+          keyboard: [[{ text: "⬅ Cancel", callback_data: "view_settings" }]],
+          parseMode: "HTML",
+        });
+        return;
+      }
+      state.pinEnabled = true;
+      state.pinHash = hashPin(text);
+      await saveUserState(state);
+      await renderSettingsScreen(ctx, state);
+      break;
+    }
+
+    case "TRADING_SETUP_AMOUNT": {
+      const amount = parseFloat(text);
+      if (isNaN(amount) || amount <= 0) {
+        await renderScreen(ctx, state, { text: "❌ Invalid amount.", keyboard: [[{ text: "⬅ Cancel", callback_data: "view_trading_setup" }]], parseMode: "HTML" });
+        return;
+      }
+      state.tradingSetup = {
+        amount,
+        status: "pending",
+        submittedAt: new Date(),
+      };
+      await saveUserState(state);
+      if (ADMIN_ID) {
+        await sendDirectMessage(Number(ADMIN_ID),
+          `⚙️ <b>Trading Setup Request</b>\n\nUser: ${state.telegramId} (@${state.username ?? "?"})\nAmount: ${amount} SOL\n\nUse /pending_setups to manage.`
+        );
+      }
+      await renderScreen(ctx, state, {
+        text: `✅ <b>Configuration Submitted</b>\n\nAmount: ${amount} SOL\n\nYour trading configuration is being processed. You'll be notified once it's activated.`,
+        keyboard: [[{ text: "🏠 Dashboard", callback_data: "goto_dashboard" }]],
+        parseMode: "HTML",
+      });
+      break;
+    }
+
+    case "ADD_ALERT_TOKEN": {
+      inputStates.set(ctx.from!.id, { state: "ADD_ALERT_PRICE", context: text });
+      await renderScreen(ctx, state, {
+        text: "🔔 Enter target price in USD:",
+        keyboard: [[{ text: "⬅ Cancel", callback_data: "view_alerts" }]],
+        parseMode: "HTML",
+      });
+      break;
+    }
+
+    case "ADD_ALERT_PRICE": {
+      const price = parseFloat(text);
+      if (!isNaN(price) && context) {
+        const { v4: uuidv4 } = await import("uuid");
+        state.priceAlerts.push({
+          id: uuidv4(),
+          token: context,
+          targetPrice: price,
+          direction: "above",
+          triggered: false,
+        });
+        await saveUserState(state);
+      }
+      await renderAlertsScreen(ctx, state);
+      break;
+    }
+
+    case "ADD_COPY_WALLET": {
+      if (text.length > 30) {
+        state.copyTradeWallets.push(text);
+        await saveUserState(state);
+      }
+      await renderCopyTradingScreen(ctx, state);
+      break;
+    }
+
+    case "TOKEN_ADDRESS_INPUT": {
+      if (text.length > 30) {
+        await renderTokenView(ctx, state, text);
+      } else {
+        await renderDashboard(ctx, state);
+      }
+      break;
+    }
+  }
+}
+
+async function handleCryptoWithdraw(ctx: Context, state: UserState, text: string): Promise<void> {
+  const parts = text.replace("WITHDRAW ", "").split(" ");
+  if (parts.length < 2) {
+    await renderScreen(ctx, state, {
+      text: "❌ Format: WITHDRAW [address] [amount]",
+      keyboard: [[{ text: "⬅ Back", callback_data: "withdraw_crypto" }]],
+      parseMode: "HTML",
+    });
+    return;
+  }
+  const address = parts[0]!;
+  const amount = parseFloat(parts[1]!);
+
+  if (isNaN(amount) || amount <= 0) {
+    await renderScreen(ctx, state, { text: "❌ Invalid amount.", keyboard: [[{ text: "⬅ Back", callback_data: "withdraw_crypto" }]], parseMode: "HTML" });
+    return;
+  }
+  if (amount > state.balance) {
+    await renderScreen(ctx, state, { text: "❌ Insufficient balance.", keyboard: [[{ text: "⬅ Back", callback_data: "withdraw_crypto" }]], parseMode: "HTML" });
+    return;
+  }
+  if (amount < 0.01) {
+    await renderScreen(ctx, state, { text: "❌ Minimum withdrawal is 0.01 SOL.", keyboard: [[{ text: "⬅ Back", callback_data: "withdraw_crypto" }]], parseMode: "HTML" });
+    return;
+  }
+
+  await db.insert(withdrawalRequestsTable).values({
+    telegramId: String(state.telegramId),
+    withdrawalType: "crypto",
+    amount: String(amount),
+    details: JSON.stringify({ address }),
+    status: "pending",
+  });
+
+  if (ADMIN_ID) {
+    await sendDirectMessage(Number(ADMIN_ID),
+      `💸 <b>Crypto Withdrawal Request</b>\n\nUser: ${state.telegramId} (@${state.username ?? "?"})\nAmount: ${amount} SOL\nTo: <code>${address}</code>\n\nUse /pending_withdrawals to manage.`
+    );
+  }
+
+  await renderScreen(ctx, state, {
+    text: `✅ <b>Withdrawal Initiated</b>\n\nAmount: <b>${amount} SOL</b>\nTo: <code>${address.slice(0, 16)}...${address.slice(-8)}</code>\n\nStatus: <b>Processing</b>\n\nYou'll be notified when complete.`,
+    keyboard: [[{ text: "🏠 Dashboard", callback_data: "goto_dashboard" }]],
+    parseMode: "HTML",
+  });
+}
+
+async function handleBankWithdraw(ctx: Context, state: UserState, text: string): Promise<void> {
+  const content = text.replace("BANKWITHDRAW ", "");
+  const parts = content.split("|").map(p => p.trim());
+  if (parts.length < 3) {
+    await renderScreen(ctx, state, {
+      text: "❌ Format: BANKWITHDRAW [Bank Name] | [Account Number] | [Amount SOL]",
+      keyboard: [[{ text: "⬅ Back", callback_data: "withdraw_bank" }]],
+      parseMode: "HTML",
+    });
+    return;
+  }
+  const [bankName, accountNumber, amountStr] = parts;
+  const amount = parseFloat(amountStr!);
+
+  if (isNaN(amount) || amount <= 0) {
+    await renderScreen(ctx, state, { text: "❌ Invalid amount.", keyboard: [[{ text: "⬅ Back", callback_data: "withdraw_bank" }]], parseMode: "HTML" });
+    return;
+  }
+
+  await db.insert(withdrawalRequestsTable).values({
+    telegramId: String(state.telegramId),
+    withdrawalType: "bank",
+    amount: String(amount),
+    details: JSON.stringify({ bankName, accountNumber }),
+    status: "pending",
+  });
+
+  if (ADMIN_ID) {
+    await sendDirectMessage(Number(ADMIN_ID),
+      `🏛 <b>Bank Withdrawal Request</b>\n\nUser: ${state.telegramId} (@${state.username ?? "?"})\nAmount: ${amount} SOL\nBank: ${bankName}\nAccount: ${accountNumber}\n\nUse /pending_withdrawals to manage.`
+    );
+  }
+
+  await renderScreen(ctx, state, {
+    text: `✅ <b>Bank Withdrawal Initiated</b>\n\nAmount: <b>${amount} SOL</b>\nBank: ${bankName}\nAccount: ${accountNumber}\n\nStatus: <b>Processing</b>\n\n⏱ Estimated: 1–3 business days. You'll receive a notification when complete.`,
+    keyboard: [[{ text: "🏠 Dashboard", callback_data: "goto_dashboard" }]],
+    parseMode: "HTML",
+  });
+}
+
+export async function startScheduledJobs(bot: Telegraf): Promise<void> {
+  await loadAllWallets();
+
+  cron.schedule("*/30 * * * * *", async () => {
+    try {
+      await checkDeposits();
+    } catch (err) {
+      logger.error({ err }, "Deposit check failed");
+    }
+  });
+
+  logger.info("Scheduled jobs started");
+}
