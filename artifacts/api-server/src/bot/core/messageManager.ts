@@ -34,6 +34,10 @@ export function setBotInstance(bot: Telegraf): void {
   botInstance = bot;
 }
 
+export function getBotInstance(): Telegraf | null {
+  return botInstance;
+}
+
 export async function renderScreen(
   ctx: Context,
   state: UserState,

@@ -107,14 +107,29 @@ export async function handlePaymentClaimed(
 
   const adminId = process.env["ADMIN_TELEGRAM_ID"];
   if (adminId) {
-    const { sendDirectMessage } = await import("../core/messageManager");
-    await sendDirectMessage(
-      Number(adminId),
-      `💎 <b>Subscription Payment Claimed</b>\n\n` +
-      `User: <code>${state.telegramId}</code> (@${state.username ?? "?"})\n` +
-      `Sub ID: <code>${subscriptionId}</code>\n\n` +
-      `Use /approve_sub ${subscriptionId} to activate.`,
-    );
+    const { getBotInstance } = await import("../core/messageManager");
+    const bot = getBotInstance();
+    if (bot) {
+      await bot.telegram.sendMessage(
+        Number(adminId),
+        `✦ <b>Subscription Payment Claimed</b>\n\n` +
+        `User: <code>${state.telegramId}</code> (@${state.username ?? "?"})\n` +
+        `Sub ID: <b>${subscriptionId}</b>\n` +
+        `Plan: <b>${SUBSCRIPTION_PLANS.find(p => p.id === state.currentView)?.label ?? "selected plan"}</b>\n\n` +
+        `Tap to action or use:\n` +
+        `/approve_sub ${subscriptionId}\n` +
+        `/decline_sub ${subscriptionId} [reason]`,
+        {
+          parse_mode: "HTML",
+          reply_markup: {
+            inline_keyboard: [[
+              { text: "✅ Approve", callback_data: `admin_approve_sub_${subscriptionId}` },
+              { text: "✗ Decline", callback_data: `admin_decline_sub_prompt_${subscriptionId}` },
+            ]],
+          },
+        },
+      );
+    }
   }
 
   await renderScreen(ctx, state, {
