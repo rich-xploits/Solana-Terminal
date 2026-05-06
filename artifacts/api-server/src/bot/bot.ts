@@ -12,9 +12,14 @@ import { renderTokenView, renderTokenSearch } from "./screens/token";
 import { renderBuyScreen, renderSellScreen, renderLimitOrderScreen, renderOrdersScreen } from "./screens/trade";
 import { renderSniperScreen } from "./screens/sniper";
 import {
-  renderBankScreen, renderDepositScreen, renderWithdrawCryptoScreen,
+  renderBankScreen, renderDepositScreen,
   renderWithdrawBankScreen, renderTxHistoryScreen,
+  renderWithdrawNoFundsScreen, renderWithdrawAddressPromptScreen,
+  renderWithdrawAmountPromptScreen, renderWithdrawSummaryScreen,
+  renderWithdrawFeePaymentScreen, renderWithdrawSubmittedScreen,
+  pendingWithdraws, WITHDRAW_FEE_RATE, WITHDRAW_MIN_USD,
 } from "./screens/bank";
+import { getSolPrice } from "./services/priceService";
 import {
   renderSettingsScreen, renderWatchlistScreen, renderAlertsScreen,
   renderCopyTradingScreen, renderTradingSetupScreen, renderTradingSetupDuration,
@@ -33,7 +38,7 @@ import { executeBuy, executeSell, createLimitOrder, getUserHoldings } from "./se
 import { enableSniper, disableSniper } from "./services/sniperService";
 import { watchWallet, loadAllWallets, checkDeposits, generateDepositQR } from "./services/depositService";
 import { sendDirectMessage } from "./core/messageManager";
-import { SUBSCRIPTION_PLANS, getPlanSolAmount, createPendingSubscription, markPendingVerification, getActiveSubscription } from "./services/subscriptionService";
+import { SUBSCRIPTION_PLANS, getPlanSolAmount, createPendingSubscription, markPendingVerification, getActiveSubscription, PAYMENT_WALLET } from "./services/subscriptionService";
 import { logger } from "../lib/logger";
 import cron from "node-cron";
 
@@ -331,12 +336,12 @@ export function createBot(): Telegraf {
     const inputState = inputStates.get(telegramId);
     if (inputState) {
       await handleTextInput(ctx, state, text, inputState.state, inputState.context);
-      inputStates.delete(telegramId);
-      return;
-    }
-
-    if (text.startsWith("WITHDRAW ")) {
-      await handleCryptoWithdraw(ctx, state, text);
+      // Only clear if the handler did NOT set a new next-step state
+      // (multi-step flows like withdrawal advance the state inside the handler)
+      const after = inputStates.get(telegramId);
+      if (after && after.state === inputState.state && after.context === inputState.context) {
+        inputStates.delete(telegramId);
+      }
       return;
     }
 
@@ -430,11 +435,114 @@ export function createBot(): Telegraf {
     await renderBankScreen(ctx, state);
   });
 
+  // ─── Withdrawal flow (multi-step) ──────────────────────────────────────────
+
   bot.action("withdraw_crypto", async (ctx) => {
     await ctx.answerCbQuery();
     const state = await getUserState(ctx.from!.id);
     if (!state) return;
-    await renderWithdrawCryptoScreen(ctx, state);
+
+    // STEP 1: Balance gate
+    if (!state.balance || state.balance <= 0) {
+      pendingWithdraws.delete(ctx.from!.id);
+      inputStates.delete(ctx.from!.id);
+      await renderWithdrawNoFundsScreen(ctx, state);
+      return;
+    }
+
+    // Reset any in-progress withdrawal
+    pendingWithdraws.delete(ctx.from!.id);
+    inputStates.set(ctx.from!.id, { state: "WITHDRAW_ADDRESS_INPUT" });
+    await renderWithdrawAddressPromptScreen(ctx, state);
+  });
+
+  bot.action("withdraw_proceed", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    const p = pendingWithdraws.get(ctx.from!.id);
+    if (!p) {
+      await renderBankScreen(ctx, state);
+      return;
+    }
+    await renderWithdrawFeePaymentScreen(ctx, state, p);
+  });
+
+  bot.action("withdraw_cancel", async (ctx) => {
+    await ctx.answerCbQuery("Cancelled");
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    pendingWithdraws.delete(ctx.from!.id);
+    inputStates.delete(ctx.from!.id);
+    await renderBankScreen(ctx, state);
+  });
+
+  bot.action("withdraw_fee_paid", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    const p = pendingWithdraws.get(ctx.from!.id);
+    if (!p) {
+      await renderBankScreen(ctx, state);
+      return;
+    }
+
+    // Persist withdrawal request
+    let requestId = 0;
+    try {
+      const [row] = await db.insert(withdrawalRequestsTable).values({
+        telegramId: String(state.telegramId),
+        withdrawalType: "crypto",
+        amount: String(p.amountSol),
+        details: JSON.stringify({
+          address: p.address,
+          requestedSol: p.amountSol,
+          feeSol: p.feeSol,
+          payoutSol: p.payoutSol,
+          solPrice: p.solPrice,
+          amountUsd: p.amountUsd,
+          feePaidClaim: true,
+        }),
+        status: "pending",
+      }).returning({ id: withdrawalRequestsTable.id });
+      requestId = row?.id ?? 0;
+    } catch (err) {
+      logger.error({ err }, "withdraw_fee_paid insert failed");
+      await ctx.answerCbQuery("Error submitting request");
+      return;
+    }
+
+    // Notify admin (single inline approve/reject) — uses existing handlers
+    if (ADMIN_ID && requestId) {
+      const feeUsd = (p.feeSol * p.solPrice).toFixed(2);
+      const payoutUsd = (p.payoutSol * p.solPrice).toFixed(2);
+      try {
+        await ctx.telegram.sendMessage(ADMIN_ID,
+          `💸 <b>Withdrawal Request</b> (#${requestId})\n\n` +
+          `User: <code>${state.telegramId}</code> (@${state.username ?? "?"})\n` +
+          `Destination:\n<code>${p.address}</code>\n\n` +
+          `Requested: <b>${p.amountSol.toFixed(6)} SOL</b> ($${p.amountUsd.toFixed(2)})\n` +
+          `Processing Fee (30%): <b>${p.feeSol.toFixed(6)} SOL</b> ($${feeUsd})\n` +
+          `Final Payout: <b>${p.payoutSol.toFixed(6)} SOL</b> ($${payoutUsd})\n\n` +
+          `🪪 Fee Payment: <i>User reports fee paid to ${PAYMENT_WALLET.slice(0, 6)}...${PAYMENT_WALLET.slice(-6)}</i>\n\n` +
+          `Verify the fee transfer on-chain, then approve/reject below.`,
+          {
+            parse_mode: "HTML",
+            reply_markup: {
+              inline_keyboard: [[
+                { text: "✅ Approve Withdrawal", callback_data: `admin_approve_wr_${requestId}` },
+                { text: "❌ Reject", callback_data: `admin_reject_wr_${requestId}` },
+              ]],
+            },
+          });
+      } catch (err) {
+        logger.error({ err }, "withdraw admin notify failed");
+      }
+    }
+
+    pendingWithdraws.delete(ctx.from!.id);
+    inputStates.delete(ctx.from!.id);
+    await renderWithdrawSubmittedScreen(ctx, state, requestId);
   });
 
   bot.action("withdraw_bank", async (ctx) => {
@@ -1124,55 +1232,62 @@ async function handleTextInput(
       }
       break;
     }
+
+    case "WITHDRAW_ADDRESS_INPUT": {
+      const addr = text.trim();
+      const isValidSol = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(addr);
+      if (!isValidSol) {
+        inputStates.set(ctx.from!.id, { state: "WITHDRAW_ADDRESS_INPUT" });
+        await renderScreen(ctx, state, {
+          text: `❌ <b>Invalid Solana address.</b>\n\nPlease paste a valid SOL wallet address.`,
+          keyboard: [[{ text: "❌ Cancel", callback_data: "withdraw_cancel" }]],
+          parseMode: "HTML",
+        });
+        break;
+      }
+      inputStates.set(ctx.from!.id, { state: "WITHDRAW_AMOUNT_INPUT", context: addr });
+      await renderWithdrawAmountPromptScreen(ctx, state, addr);
+      break;
+    }
+
+    case "WITHDRAW_AMOUNT_INPUT": {
+      const address = context!;
+      const amount = parseFloat(text.replace(",", ".").trim());
+      const solPrice = await getSolPrice().catch(() => 0);
+
+      const reprompt = (msg: string) => {
+        inputStates.set(ctx.from!.id, { state: "WITHDRAW_AMOUNT_INPUT", context: address });
+        return renderWithdrawAmountPromptScreen(ctx, state, address, msg);
+      };
+
+      if (isNaN(amount) || amount <= 0) {
+        await reprompt("Invalid amount. Enter a number in SOL.");
+        break;
+      }
+      if (amount > state.balance) {
+        await reprompt(`Insufficient balance. Available: ${state.balance.toFixed(6)} SOL.`);
+        break;
+      }
+      if (solPrice <= 0) {
+        await reprompt("Could not fetch SOL price. Try again in a moment.");
+        break;
+      }
+      const amountUsd = amount * solPrice;
+      if (amountUsd < WITHDRAW_MIN_USD) {
+        await reprompt(`Minimum withdrawal is $${WITHDRAW_MIN_USD} (≈ ${(WITHDRAW_MIN_USD / solPrice).toFixed(4)} SOL).`);
+        break;
+      }
+
+      const feeSol = +(amount * WITHDRAW_FEE_RATE).toFixed(8);
+      const payoutSol = +(amount - feeSol).toFixed(8);
+      const pending = { address, amountSol: amount, feeSol, payoutSol, solPrice, amountUsd };
+      pendingWithdraws.set(ctx.from!.id, pending);
+      await renderWithdrawSummaryScreen(ctx, state, pending);
+      break;
+    }
   }
 }
 
-async function handleCryptoWithdraw(ctx: Context, state: UserState, text: string): Promise<void> {
-  const parts = text.replace("WITHDRAW ", "").split(" ");
-  if (parts.length < 2) {
-    await renderScreen(ctx, state, {
-      text: "❌ Format: WITHDRAW [address] [amount]",
-      keyboard: [[{ text: "⬅ Back", callback_data: "withdraw_crypto" }]],
-      parseMode: "HTML",
-    });
-    return;
-  }
-  const address = parts[0]!;
-  const amount = parseFloat(parts[1]!);
-
-  if (isNaN(amount) || amount <= 0) {
-    await renderScreen(ctx, state, { text: "❌ Invalid amount.", keyboard: [[{ text: "⬅ Back", callback_data: "withdraw_crypto" }]], parseMode: "HTML" });
-    return;
-  }
-  if (amount > state.balance) {
-    await renderScreen(ctx, state, { text: "❌ Insufficient balance.", keyboard: [[{ text: "⬅ Back", callback_data: "withdraw_crypto" }]], parseMode: "HTML" });
-    return;
-  }
-  if (amount < 0.01) {
-    await renderScreen(ctx, state, { text: "❌ Minimum withdrawal is 0.01 SOL.", keyboard: [[{ text: "⬅ Back", callback_data: "withdraw_crypto" }]], parseMode: "HTML" });
-    return;
-  }
-
-  await db.insert(withdrawalRequestsTable).values({
-    telegramId: String(state.telegramId),
-    withdrawalType: "crypto",
-    amount: String(amount),
-    details: JSON.stringify({ address }),
-    status: "pending",
-  });
-
-  if (ADMIN_ID) {
-    await sendDirectMessage(Number(ADMIN_ID),
-      `💸 <b>Crypto Withdrawal Request</b>\n\nUser: ${state.telegramId} (@${state.username ?? "?"})\nAmount: ${amount} SOL\nTo: <code>${address}</code>\n\nUse /pending_withdrawals to manage.`
-    );
-  }
-
-  await renderScreen(ctx, state, {
-    text: `✅ <b>Withdrawal Initiated</b>\n\nAmount: <b>${amount} SOL</b>\nTo: <code>${address.slice(0, 16)}...${address.slice(-8)}</code>\n\nStatus: <b>Processing</b>\n\nYou'll be notified when complete.`,
-    keyboard: [[{ text: "🏠 Dashboard", callback_data: "goto_dashboard" }]],
-    parseMode: "HTML",
-  });
-}
 
 async function handleBankWithdraw(ctx: Context, state: UserState, text: string): Promise<void> {
   const content = text.replace("BANKWITHDRAW ", "");

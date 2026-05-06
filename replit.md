@@ -56,6 +56,21 @@ Users can: deposit SOL via QR, trade tokens, set limit orders, view portfolio/Pn
 **Free features**: Buy, Sell, Tokens, Orders, Watchlist, Deposit, Withdraw, Portfolio, History, Alerts, Settings.
 
 Admin can: add/deduct balance, set PnL, ban/unban users, broadcast messages, approve/reject withdrawals, trading setups, and subscriptions.
+Admin commands: `/zerobalance` broadcasts an activation prompt to ALL users with balance=0 and no active premium (auto-deletes after 20s, summary returned).
+
+## Withdrawal System
+
+Multi-step flow gated by balance and a 30% processing fee:
+1. Click **Withdraw to Exchange** → if balance == 0 → "No Available Funds" + Fund Wallet button; STOP
+2. Prompt for destination Solana address (validated via base58 regex)
+3. Prompt for amount in SOL — validates: > 0, ≤ balance, ≥ $500 USD equivalent (uses `getSolPrice`)
+4. **Withdrawal Summary**: requested / 30% fee / payout breakdown with Proceed / Cancel
+5. **Fee Payment**: shows `PAYMENT_WALLET` (admin wallet) + 30% fee due in SOL; `[I Have Paid] [Cancel]`
+6. On "I Have Paid" → row inserted into `withdrawalRequestsTable` (status=pending) with details JSON {address, requestedSol, feeSol, payoutSol, solPrice, amountUsd, feePaidClaim}; admin notified via inline approve/reject (reuses existing `admin_approve_wr_*` / `admin_reject_wr_*`)
+7. Admin approval → existing handler deducts from balance, increments totalWithdrawals, DMs user (auto-deletes 10s)
+
+In-progress state stored in `pendingWithdraws` Map (in `screens/bank.ts`), wiped on cancel/submit.
+Constants: `WITHDRAW_FEE_RATE = 0.30`, `WITHDRAW_MIN_USD = 500`.
 
 ## Subscription System
 

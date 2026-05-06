@@ -1,7 +1,7 @@
 import { Context, Telegraf } from "telegraf";
 import { db } from "@workspace/db";
 import { usersTable, transactionsTable, withdrawalRequestsTable, subscriptionsTable } from "@workspace/db";
-import { eq } from "drizzle-orm";
+import { eq, and } from "drizzle-orm";
 import { invalidateCache, getAllUsers } from "../core/stateManager";
 import { sendDirectMessage } from "../core/messageManager";
 import { activateSubscription, getPendingSubscriptions } from "../services/subscriptionService";
@@ -410,7 +410,20 @@ async function handleWithdrawalApproval(ctx: Context, id: number, status: "appro
   try {
     const [wr] = await db.select().from(withdrawalRequestsTable).where(eq(withdrawalRequestsTable.id, id));
     if (!wr) { await ctx.answerCbQuery("Request not found"); return; }
-    await db.update(withdrawalRequestsTable).set({ status }).where(eq(withdrawalRequestsTable.id, id));
+    if (wr.status !== "pending") {
+      await ctx.answerCbQuery(`Already ${wr.status}`);
+      return;
+    }
+    // Idempotent guard: only flip from pending → status; if 0 rows changed, abort
+    const updated = await db
+      .update(withdrawalRequestsTable)
+      .set({ status, processedAt: new Date() })
+      .where(and(eq(withdrawalRequestsTable.id, id), eq(withdrawalRequestsTable.status, "pending")))
+      .returning({ id: withdrawalRequestsTable.id });
+    if (updated.length === 0) {
+      await ctx.answerCbQuery("Already processed");
+      return;
+    }
     if (status === "approved") {
       const [user] = await db.select().from(usersTable).where(eq(usersTable.telegramId, wr.telegramId));
       if (user) {
