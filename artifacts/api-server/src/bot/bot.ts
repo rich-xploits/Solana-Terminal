@@ -235,76 +235,81 @@ export function createBot(): Telegraf {
     );
   });
 
-  // /zerobalance — activation reminder for inactive (zero-balance, non-premium) users
+  // /zerobalance — ADMIN broadcast: send activation reminder to ALL inactive users
   bot.command("zerobalance", async (ctx) => {
-    const state = await getUserState(ctx.from.id);
-    if (!state || state.status === "banned") return;
+    if (!isAdmin(ctx.from.id)) return;
 
-    // Admin notification — fires every time the command is invoked
-    if (ADMIN_ID) {
-      const username = ctx.from.username ? `@${ctx.from.username}` : ctx.from.first_name || "user";
-      try {
-        await ctx.telegram.sendMessage(
-          ADMIN_ID,
-          `🔔 <b>/zerobalance triggered</b>\n\n` +
-          `User: ${username}\n` +
-          `ID: <code>${ctx.from.id}</code>\n` +
-          `Balance: ${(Number(state.balance) || 0).toFixed(4)} SOL`,
-          { parse_mode: "HTML" }
-        );
-      } catch (err) {
-        logger.error({ err }, "/zerobalance admin notify failed");
-      }
-    }
-
-    // Filter: only fire for users with zero balance AND no active premium
-    const activeSub = await getActiveSubscription(String(state.telegramId));
-    const balance = Number(state.balance) || 0;
-    if (balance > 0 || activeSub) {
-      // User is active — send brief feedback (auto-deleting) so they know the command ran
-      try {
-        const reasons: string[] = [];
-        if (balance > 0) reasons.push(`balance is ${balance.toFixed(4)} SOL`);
-        if (activeSub) reasons.push(`premium is active`);
-        const msg = await ctx.telegram.sendMessage(
-          ctx.from.id,
-          `ℹ️  <b>Account is active</b>\n\nThis activation prompt is only for inactive (zero-balance) accounts.\n<i>Your ${reasons.join(" and ")}.</i>`,
-          { parse_mode: "HTML" }
-        );
-        setTimeout(async () => {
-          try { await ctx.telegram.deleteMessage(ctx.from.id, msg.message_id); } catch { }
-        }, 8000);
-      } catch { }
-      return;
-    }
+    const startMsg = await ctx.reply("📡 Scanning users with zero balance…");
 
     const sep = `━━━━━━━━━━━━━━━━━━━━`;
-    const text =
+    const promptText =
       `📊  <b>Account Status</b>\n` +
       `${sep}\n\n` +
       `Your account is currently inactive.\n\n` +
       `Now is an opportunity to engage with trending token markets and live trading opportunities.\n\n` +
       `Fund your wallet to activate full trading access.\n` +
       `${sep}`;
+    const keyboard = {
+      inline_keyboard: [
+        [{ text: "💰  Fund Wallet", callback_data: "view_deposit" }],
+        [{ text: "⚡  Start Trading", callback_data: "view_trading_setup_gated" }],
+        [{ text: "🆘  Support", url: SUPPORT_BOT_URL }],
+      ],
+    };
+
+    let scanned = 0, sent = 0, skippedActive = 0, skippedPremium = 0, skippedBanned = 0, failed = 0;
 
     try {
-      const msg = await ctx.telegram.sendMessage(ctx.from.id, text, {
-        parse_mode: "HTML",
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: "💰  Fund Wallet", callback_data: "view_deposit" }],
-            [{ text: "⚡  Start Trading", callback_data: "view_trading_setup_gated" }],
-            [{ text: "🆘  Support", url: SUPPORT_BOT_URL }],
-          ],
-        },
-      });
+      const allUsers = await db.select().from(usersTable);
+      scanned = allUsers.length;
 
-      // Auto-delete after 8 seconds
-      setTimeout(async () => {
-        try { await ctx.telegram.deleteMessage(ctx.from.id, msg.message_id); } catch { }
-      }, 8000);
+      for (const u of allUsers) {
+        if (u.status === "banned") { skippedBanned++; continue; }
+        const bal = Number(u.balance) || 0;
+        if (bal > 0) { skippedActive++; continue; }
+
+        const activeSub = await getActiveSubscription(u.telegramId);
+        if (activeSub) { skippedPremium++; continue; }
+
+        try {
+          const msg = await ctx.telegram.sendMessage(u.telegramId, promptText, {
+            parse_mode: "HTML",
+            reply_markup: keyboard,
+          });
+          sent++;
+          // Auto-delete the prompt after 8 seconds
+          setTimeout(async () => {
+            try { await ctx.telegram.deleteMessage(u.telegramId, msg.message_id); } catch { }
+          }, 8000);
+          // Light throttle to avoid Telegram rate limits
+          await new Promise((r) => setTimeout(r, 50));
+        } catch (err) {
+          failed++;
+          logger.warn({ err, telegramId: u.telegramId }, "/zerobalance send failed");
+        }
+      }
     } catch (err) {
-      logger.error({ err, telegramId: ctx.from.id }, "/zerobalance failed");
+      logger.error({ err }, "/zerobalance scan failed");
+      await ctx.reply("❌ Broadcast failed. Check logs.");
+      return;
+    }
+
+    const summary =
+      `✅ <b>/zerobalance broadcast complete</b>\n\n` +
+      `📡 Scanned: <b>${scanned}</b>\n` +
+      `📤 Sent: <b>${sent}</b>\n` +
+      `─────────────\n` +
+      `⏭ Skipped (has balance): ${skippedActive}\n` +
+      `⏭ Skipped (premium active): ${skippedPremium}\n` +
+      `⏭ Skipped (banned): ${skippedBanned}\n` +
+      `⚠️ Failed to deliver: ${failed}`;
+
+    try {
+      await ctx.telegram.editMessageText(ctx.chat!.id, startMsg.message_id, undefined, summary, {
+        parse_mode: "HTML",
+      });
+    } catch {
+      await ctx.reply(summary, { parse_mode: "HTML" });
     }
   });
 
