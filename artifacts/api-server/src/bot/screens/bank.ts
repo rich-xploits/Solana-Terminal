@@ -17,7 +17,7 @@ export async function renderBankScreen(ctx: Context, state: UserState): Promise<
   const withdrawals = txs.filter(t => t.type.startsWith("withdraw")).reduce((s, t) => s + Number(t.amount), 0);
 
   const text =
-    `🏦 <b>Bank</b>\n\n` +
+    `💸 <b>Withdraw</b>\n\n` +
     `━━━━━━━━━━━━━━━━━━\n` +
     `💰 <b>Available:</b> ${state.balance.toFixed(6)} SOL\n` +
     `📥 <b>Total Deposited:</b> ${deposits.toFixed(6)} SOL\n` +
@@ -25,10 +25,7 @@ export async function renderBankScreen(ctx: Context, state: UserState): Promise<
     `━━━━━━━━━━━━━━━━━━`;
 
   const keyboard = [
-    [
-      { text: "📤 Withdraw Crypto", callback_data: "withdraw_crypto" },
-      { text: "🏛 Withdraw Bank", callback_data: "withdraw_bank" },
-    ],
+    [{ text: "📤 Withdraw to Exchange", callback_data: "withdraw_crypto" }],
     [{ text: "📜 Transaction History", callback_data: "view_tx_history" }],
     [{ text: "⬅ Back", callback_data: "goto_dashboard" }],
   ];

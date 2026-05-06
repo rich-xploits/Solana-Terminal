@@ -65,7 +65,7 @@ export async function renderDashboard(ctx: Context, state: UserState): Promise<v
     ],
     [
       { text: "💳 Deposit Solana", callback_data: "view_deposit" },
-      { text: "🏦 Bank", callback_data: "view_bank" },
+      { text: "💸 Withdraw", callback_data: "view_bank" },
     ],
     [
       { text: "⚙️ Trading Setup", callback_data: "view_trading_setup" },
