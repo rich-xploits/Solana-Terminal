@@ -7,6 +7,7 @@ import { getUserState, saveUserState, UserState, invalidateCache } from "./core/
 import { generateSolanaWallet, hashPin, verifyPin } from "./core/walletManager";
 import { setBotInstance, renderScreen, cleanupOldMessage } from "./core/messageManager";
 import { renderDashboard } from "./screens/dashboard";
+import { renderSupportScreen, renderSupportHandoff } from "./screens/support";
 import { renderTokenView, renderTokenSearch } from "./screens/token";
 import { renderBuyScreen, renderSellScreen, renderLimitOrderScreen, renderOrdersScreen } from "./screens/trade";
 import { renderSniperScreen } from "./screens/sniper";
@@ -294,6 +295,20 @@ export function createBot(): Telegraf {
     const state = await getUserState(ctx.from!.id);
     if (!state) return;
     await renderDashboard(ctx, state);
+  });
+
+  bot.action("view_support", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderSupportScreen(ctx, state);
+  });
+
+  bot.action("support_connect", async (ctx) => {
+    await ctx.answerCbQuery();
+    const state = await getUserState(ctx.from!.id);
+    if (!state) return;
+    await renderSupportHandoff(ctx, state);
   });
 
   bot.action("refresh_dashboard", async (ctx) => {

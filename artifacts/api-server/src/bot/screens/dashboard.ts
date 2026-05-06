@@ -77,6 +77,7 @@ export async function renderDashboard(ctx: Context, state: UserState): Promise<v
     ],
     [
       { text: "⚙  Settings", callback_data: "view_settings" },
+      { text: "🆘  Support", callback_data: "view_support" },
     ],
   ];
 
