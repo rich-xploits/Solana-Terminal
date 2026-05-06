@@ -38,17 +38,22 @@ export async function renderDashboard(ctx: Context, state: UserState): Promise<v
     ? `Active  ·  Expires ${formatExpiry(new Date(activeSub.expiresAt))}`
     : `Inactive`;
 
+  const sep = `━━━━━━━━━━━━━━━━━━━━`;
+
   const text =
     `⌂  <b>Dashboard</b>\n` +
     `<code>${state.walletAddress.slice(0, 6)}···${state.walletAddress.slice(-6)}</code>\n\n` +
+    `${sep}\n` +
     `<b>Balance</b>\n` +
     `${state.balance.toFixed(6)} SOL  ·  ${formatPrice(solPrice)} / SOL\n\n` +
     `<b>Portfolio</b>  ·  <b>PnL</b>\n` +
-    `${portfolioValue.toFixed(6)} SOL  ·  ${pnlStr}\n\n` +
-    `<b>✦ Premium</b>\n` +
+    `${portfolioValue.toFixed(6)} SOL  ·  ${pnlStr}\n` +
+    `${sep}\n\n` +
+    `✦  <b>Premium</b>\n` +
     `${subStatus}\n\n` +
+    `${sep}\n` +
     `▣  <b>Positions</b>\n` +
-    `${holdingsText}`;
+    `${holdingsText}${sep}`;
 
   const keyboard = [
     [

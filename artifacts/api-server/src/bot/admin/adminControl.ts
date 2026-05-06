@@ -1,14 +1,13 @@
 import { Telegraf, Context } from "telegraf";
-import { message } from "telegraf/filters";
 import { db } from "@workspace/db";
 import { usersTable, subscriptionsTable } from "@workspace/db";
-import { eq, and, gt, or } from "drizzle-orm";
+import { eq, and, gt } from "drizzle-orm";
 import { isAdmin } from "./adminPanel";
 import { sendDirectMessage } from "../core/messageManager";
 import { SUBSCRIPTION_PLANS } from "../services/subscriptionService";
 import { logger } from "../../lib/logger";
 
-// ─── Admin Multi-Step State ────────────────────────────────────────────────────
+// ─── Admin Flow State ─────────────────────────────────────────────────────────
 
 export interface AdminFlowState {
   step: string;
@@ -17,9 +16,15 @@ export interface AdminFlowState {
 
 export const adminStates = new Map<number, AdminFlowState>();
 
-// ─── Helpers ───────────────────────────────────────────────────────────────────
+// Tracks the single admin panel message per admin (edited in place)
+const adminPanelMsgIds = new Map<number, number>();
+
+// ─── Constants ────────────────────────────────────────────────────────────────
 
 const BROADCAST_DELAY_MS = 75;
+const SEP = `━━━━━━━━━━━━━━━━━━━━`;
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
 
 async function getAllUsers() {
   return db.select().from(usersTable);
@@ -28,41 +33,104 @@ async function getAllUsers() {
 async function getPremiumUserIds(): Promise<string[]> {
   const now = new Date();
   const subs = await db.select().from(subscriptionsTable)
-    .where(and(
-      eq(subscriptionsTable.status, "active"),
-      gt(subscriptionsTable.expiresAt, now),
-    ));
+    .where(and(eq(subscriptionsTable.status, "active"), gt(subscriptionsTable.expiresAt, now)));
   return [...new Set(subs.map(s => s.telegramId))];
 }
 
 async function getFreeUserIds(): Promise<string[]> {
   const allUsers = await getAllUsers();
-  const premiumIds = await getPremiumUserIds();
-  const premiumSet = new Set(premiumIds);
-  return allUsers.map(u => u.telegramId).filter(id => !premiumSet.has(id));
+  const premiumIds = new Set(await getPremiumUserIds());
+  return allUsers.map(u => u.telegramId).filter(id => !premiumIds.has(id));
 }
 
 function sleep(ms: number) {
   return new Promise<void>(resolve => setTimeout(resolve, ms));
 }
 
-async function scheduleDelete(ctx: Context, chatId: number, messageId: number, minutes = 30) {
-  setTimeout(async () => {
-    try {
-      await ctx.telegram.deleteMessage(chatId, messageId);
-    } catch { }
-  }, minutes * 60 * 1000);
-}
-
-async function sendAdminMessage(ctx: Context, text: string, extra?: Parameters<typeof ctx.telegram.sendMessage>[2]) {
+// Send a temporary message to admin that auto-deletes after 10 min
+async function sendTempMessage(ctx: Context, text: string, extra?: Parameters<typeof ctx.telegram.sendMessage>[2]) {
   try {
     const msg = await ctx.telegram.sendMessage(ctx.from!.id, text, extra);
-    scheduleDelete(ctx, ctx.from!.id, msg.message_id, 30);
+    setTimeout(async () => {
+      try { await ctx.telegram.deleteMessage(ctx.from!.id, msg.message_id); } catch { }
+    }, 10 * 60 * 1000);
     return msg;
   } catch (err) {
-    logger.error({ err }, "Failed to send admin message");
+    logger.error({ err }, "Failed to send temp admin message");
     return null;
   }
+}
+
+// ─── Panel Renderer ───────────────────────────────────────────────────────────
+// All sub-screens use ctx.editMessageText when coming from a button press.
+// The /admin command creates or re-edits the tracked panel message.
+
+const PANEL_KEYBOARD = {
+  inline_keyboard: [
+    [
+      { text: "📢 Broadcast", callback_data: "admin_broadcast" },
+      { text: "👤 Message User", callback_data: "admin_msg_user" },
+    ],
+    [
+      { text: "🎁 Gift Premium", callback_data: "admin_gift_premium" },
+      { text: "✦ Manage Subs", callback_data: "admin_manage_subs" },
+    ],
+    [
+      { text: "▣ View Stats", callback_data: "admin_view_stats" },
+      { text: "⚙ System", callback_data: "admin_system_settings" },
+    ],
+    [
+      { text: "📋 Pending Subs", callback_data: "admin_pending_subs_inline" },
+      { text: "💸 Withdrawals", callback_data: "admin_pending_withdrawals_inline" },
+    ],
+    [{ text: "✕ Close", callback_data: "admin_close" }],
+  ],
+};
+
+const PANEL_TEXT =
+  `⚙  <b>Admin Panel</b>\n\n` +
+  `${SEP}\n` +
+  `Manage bot operations, users, and subscriptions.\n` +
+  `${SEP}`;
+
+async function showAdminPanelFromCommand(ctx: Context) {
+  const adminId = ctx.from!.id;
+  const existingMsgId = adminPanelMsgIds.get(adminId);
+
+  if (existingMsgId) {
+    // Try to edit the existing panel message
+    try {
+      await ctx.telegram.editMessageText(adminId, existingMsgId, undefined, PANEL_TEXT, {
+        parse_mode: "HTML",
+        reply_markup: PANEL_KEYBOARD,
+      });
+      return;
+    } catch {
+      // Message gone — fall through to send new
+      adminPanelMsgIds.delete(adminId);
+    }
+  }
+
+  // Send fresh panel
+  try {
+    const msg = await ctx.telegram.sendMessage(adminId, PANEL_TEXT, {
+      parse_mode: "HTML",
+      reply_markup: PANEL_KEYBOARD,
+    });
+    adminPanelMsgIds.set(adminId, msg.message_id);
+  } catch (err) {
+    logger.error({ err }, "Failed to send admin panel");
+  }
+}
+
+// Used from action handlers — edits the button message in place
+async function editToPanel(ctx: Context) {
+  try {
+    await ctx.editMessageText(PANEL_TEXT, {
+      parse_mode: "HTML",
+      reply_markup: PANEL_KEYBOARD,
+    });
+  } catch { }
 }
 
 // ─── Stats ────────────────────────────────────────────────────────────────────
@@ -81,73 +149,151 @@ async function getStats() {
   return { total, premium, free, totalDeposits, banned };
 }
 
-// ─── Admin Panel UI ───────────────────────────────────────────────────────────
+// ─── Text Input Handler ───────────────────────────────────────────────────────
 
-async function showAdminPanel(ctx: Context) {
-  await sendAdminMessage(ctx,
-    `🛠 <b>Admin Control Panel</b>\n\nManage your bot operations and users.`,
-    {
-      parse_mode: "HTML",
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "📢 Broadcast", callback_data: "admin_broadcast" }, { text: "👤 Message User", callback_data: "admin_msg_user" }],
-          [{ text: "🎁 Gift Premium", callback_data: "admin_gift_premium" }, { text: "💎 Manage Subscriptions", callback_data: "admin_manage_subs" }],
-          [{ text: "📊 View Stats", callback_data: "admin_view_stats" }, { text: "⚙️ Settings", callback_data: "admin_system_settings" }],
-          [{ text: "🔙 Close", callback_data: "admin_close" }],
-        ],
-      },
+export async function handleAdminTextInput(ctx: Context, text: string): Promise<boolean> {
+  const adminId = ctx.from!.id;
+  const state = adminStates.get(adminId);
+  if (!state) return false;
+
+  switch (state.step) {
+    case "BROADCAST_MESSAGE":
+      await broadcastMessageReceived(ctx, state, text);
+      adminStates.delete(adminId);
+      return true;
+
+    case "MSG_USER_ID":
+      adminStates.set(adminId, { step: "MSG_USER_MESSAGE", data: { userId: text.trim() } });
+      await sendTempMessage(ctx,
+        `👤 Message to <code>${text.trim()}</code>\n\nSend your message now:`,
+        { parse_mode: "HTML" }
+      );
+      return true;
+
+    case "MSG_USER_MESSAGE":
+      await executeMessageUserText(ctx, state, text);
+      adminStates.delete(adminId);
+      return true;
+
+    case "GIFT_USER_ID":
+      adminStates.set(adminId, { step: "GIFT_DURATION", data: { userId: text.trim() } });
+      await sendTempMessage(ctx,
+        `🎁 Gift to <code>${text.trim()}</code> — select duration:`,
+        {
+          parse_mode: "HTML",
+          reply_markup: {
+            inline_keyboard: [
+              SUBSCRIPTION_PLANS.slice(0, 3).map(p => ({ text: p.label, callback_data: `admin_gift_dur_${p.id}` })),
+              SUBSCRIPTION_PLANS.slice(3).map(p => ({ text: p.label, callback_data: `admin_gift_dur_${p.id}` })),
+              [{ text: "✕ Cancel", callback_data: "admin_panel" }],
+            ],
+          },
+        }
+      );
+      return true;
+
+    case "SUB_ADD_USER": {
+      adminStates.set(adminId, { step: "SUB_ADD_PLAN", data: { userId: text.trim() } });
+      await sendTempMessage(ctx,
+        `➕ Select plan for <code>${text.trim()}</code>:`,
+        {
+          parse_mode: "HTML",
+          reply_markup: {
+            inline_keyboard: [
+              SUBSCRIPTION_PLANS.slice(0, 3).map(p => ({ text: p.label, callback_data: `admin_sub_plan_${p.id}` })),
+              SUBSCRIPTION_PLANS.slice(3).map(p => ({ text: p.label, callback_data: `admin_sub_plan_${p.id}` })),
+              [{ text: "✕ Cancel", callback_data: "admin_manage_subs" }],
+            ],
+          },
+        }
+      );
+      return true;
     }
-  );
+
+    case "SUB_REMOVE_USER": {
+      const userId = text.trim();
+      await db.update(subscriptionsTable)
+        .set({ status: "cancelled" })
+        .where(and(eq(subscriptionsTable.telegramId, userId), eq(subscriptionsTable.status, "active")));
+      adminStates.delete(adminId);
+      await sendTempMessage(ctx, `✅ Premium removed for <code>${userId}</code>`, { parse_mode: "HTML" });
+      await sendDirectMessage(Number(userId), `Your premium subscription has been deactivated.`);
+      return true;
+    }
+
+    case "SUB_EXTEND_USER": {
+      adminStates.set(adminId, { step: "SUB_EXTEND_PLAN", data: { userId: text.trim() } });
+      await sendTempMessage(ctx,
+        `⏳ Extend for <code>${text.trim()}</code> — select duration:`,
+        {
+          parse_mode: "HTML",
+          reply_markup: {
+            inline_keyboard: [
+              SUBSCRIPTION_PLANS.slice(0, 3).map(p => ({ text: p.label, callback_data: `admin_ext_plan_${p.id}` })),
+              SUBSCRIPTION_PLANS.slice(3).map(p => ({ text: p.label, callback_data: `admin_ext_plan_${p.id}` })),
+              [{ text: "✕ Cancel", callback_data: "admin_manage_subs" }],
+            ],
+          },
+        }
+      );
+      return true;
+    }
+
+    case "PROMO_CUSTOM_DAYS": {
+      const days = parseInt(text);
+      if (isNaN(days) || days <= 0) {
+        await sendTempMessage(ctx, `Enter a valid number of days:`, { parse_mode: "HTML" });
+        return true;
+      }
+      adminStates.set(adminId, { ...state, step: "PROMO_NAME", data: { ...state.data, days } });
+      await sendTempMessage(ctx, `Campaign name (or type <b>skip</b>):`, { parse_mode: "HTML" });
+      return true;
+    }
+
+    case "PROMO_NAME":
+      await promoNameReceived(ctx, state, text);
+      return true;
+
+    default:
+      return false;
+  }
+}
+
+export async function handleAdminPhotoInput(ctx: Context, fileId: string, caption?: string): Promise<boolean> {
+  const adminId = ctx.from!.id;
+  const state = adminStates.get(adminId);
+  if (!state) return false;
+
+  if (state.step === "BROADCAST_MESSAGE") {
+    await broadcastMessageReceived(ctx, state, caption, fileId);
+    adminStates.delete(adminId);
+    return true;
+  }
+  if (state.step === "MSG_USER_MESSAGE") {
+    await executeMessageUserPhoto(ctx, state, fileId, caption);
+    adminStates.delete(adminId);
+    return true;
+  }
+  return false;
 }
 
 // ─── Broadcast Flow ───────────────────────────────────────────────────────────
 
-async function startBroadcast(ctx: Context) {
-  adminStates.delete(ctx.from!.id);
-  await ctx.answerCbQuery().catch(() => { });
-  await sendAdminMessage(ctx,
-    `📢 <b>Broadcast</b>\n\nSelect target audience:`,
-    {
-      parse_mode: "HTML",
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "👥 All Users", callback_data: "admin_bc_all" }],
-          [{ text: "💎 Premium Users", callback_data: "admin_bc_premium" }],
-          [{ text: "🆓 Free Users", callback_data: "admin_bc_free" }],
-          [{ text: "❌ Cancel", callback_data: "admin_bc_cancel" }],
-        ],
-      },
-    }
-  );
-}
-
-async function broadcastAudienceSelected(ctx: Context, audience: "all" | "premium" | "free") {
-  await ctx.answerCbQuery().catch(() => { });
-  adminStates.set(ctx.from!.id, { step: "BROADCAST_MESSAGE", data: { audience } });
-  const label = audience === "all" ? "👥 All Users" : audience === "premium" ? "💎 Premium Users" : "🆓 Free Users";
-  await sendAdminMessage(ctx,
-    `📢 <b>Broadcast to ${label}</b>\n\n✉️ Send the message you want to broadcast:`,
-    { parse_mode: "HTML" }
-  );
-}
-
 async function broadcastMessageReceived(ctx: Context, state: AdminFlowState, text?: string, photo?: string) {
   const audience = state.data["audience"] as string;
-  const label = audience === "all" ? "👥 All Users" : audience === "premium" ? "💎 Premium Users" : "🆓 Free Users";
-  adminStates.set(ctx.from!.id, {
-    step: "BROADCAST_CONFIRM",
-    data: { audience, message: text, photo },
-  });
-
-  const preview = text ? (text.length > 100 ? text.slice(0, 100) + "..." : text) : "[📷 Image]";
-  await sendAdminMessage(ctx,
-    `⚠️ <b>Confirm Broadcast</b>\n\nTarget: <b>${label}</b>\nMessage: <i>${preview}</i>\n\nYou are about to send this to selected users.`,
+  const label = audience === "all" ? "All Users" : audience === "premium" ? "Premium Users" : "Free Users";
+  adminStates.set(ctx.from!.id, { step: "BROADCAST_CONFIRM", data: { audience, message: text, photo } });
+  const preview = text ? (text.length > 100 ? text.slice(0, 100) + "..." : text) : "[Photo]";
+  await sendTempMessage(ctx,
+    `⚠️ <b>Confirm Broadcast</b>\n\n${SEP}\nTarget: <b>${label}</b>\nPreview: <i>${preview}</i>\n${SEP}`,
     {
       parse_mode: "HTML",
       reply_markup: {
         inline_keyboard: [
-          [{ text: "✅ Send Broadcast", callback_data: "admin_bc_confirm" }],
-          [{ text: "❌ Cancel", callback_data: "admin_bc_cancel" }],
+          [
+            { text: "✅ Send", callback_data: "admin_bc_confirm" },
+            { text: "✕ Cancel", callback_data: "admin_bc_cancel" },
+          ],
         ],
       },
     }
@@ -155,8 +301,9 @@ async function broadcastMessageReceived(ctx: Context, state: AdminFlowState, tex
 }
 
 async function executeBroadcast(ctx: Context, state: AdminFlowState) {
-  await ctx.answerCbQuery("📤 Sending...").catch(() => { });
+  await ctx.answerCbQuery("Sending...").catch(() => { });
   adminStates.delete(ctx.from!.id);
+  try { await ctx.deleteMessage(); } catch { }
 
   const audience = state.data["audience"] as string;
   const msgText = state.data["message"] as string | undefined;
@@ -172,565 +319,182 @@ async function executeBroadcast(ctx: Context, state: AdminFlowState) {
     targetIds = await getFreeUserIds();
   }
 
-  let sent = 0;
-  let failed = 0;
-
+  let sent = 0; let failed = 0;
   for (const uid of targetIds) {
     try {
       if (photo) {
-        await ctx.telegram.sendPhoto(Number(uid), photo, {
-          caption: msgText,
-          parse_mode: "HTML",
-        });
+        await ctx.telegram.sendPhoto(Number(uid), photo, { caption: msgText, parse_mode: "HTML" });
       } else if (msgText) {
         await sendDirectMessage(Number(uid), msgText);
       }
       sent++;
-    } catch {
-      failed++;
-    }
+    } catch { failed++; }
     await sleep(BROADCAST_DELAY_MS);
   }
-
-  await sendAdminMessage(ctx,
-    `✅ <b>Broadcast Complete</b>\n\nSent to: <b>${sent}</b> users\nFailed: <b>${failed}</b> users`,
+  await sendTempMessage(ctx,
+    `✅ <b>Broadcast Complete</b>\n\n${SEP}\nSent: <b>${sent}</b>\nFailed: <b>${failed}</b>\n${SEP}`,
     { parse_mode: "HTML" }
   );
 }
 
 // ─── Message User Flow ────────────────────────────────────────────────────────
 
-async function startMessageUser(ctx: Context) {
-  adminStates.delete(ctx.from!.id);
-  await ctx.answerCbQuery().catch(() => { });
-  adminStates.set(ctx.from!.id, { step: "MSG_USER_ID", data: {} });
-  await sendAdminMessage(ctx,
-    `👤 <b>Message User</b>\n\nEnter the user's Telegram ID:`,
-    { parse_mode: "HTML" }
-  );
-}
-
-async function messageUserIdReceived(ctx: Context, userId: string) {
-  adminStates.set(ctx.from!.id, { step: "MSG_USER_MESSAGE", data: { userId } });
-  await sendAdminMessage(ctx,
-    `👤 <b>Message to user ${userId}</b>\n\nSend your message:`,
-    { parse_mode: "HTML" }
-  );
-}
-
-async function messageUserMessageReceived(ctx: Context, state: AdminFlowState, text?: string, photo?: string) {
+async function executeMessageUserText(ctx: Context, state: AdminFlowState, text: string) {
   const userId = state.data["userId"] as string;
-  adminStates.set(ctx.from!.id, { step: "MSG_USER_CONFIRM", data: { userId, message: text, photo } });
-  const preview = text ? (text.length > 100 ? text.slice(0, 100) + "..." : text) : "[📷 Image]";
-  await sendAdminMessage(ctx,
-    `⚠️ Send this message to user <code>${userId}</code>?\n\n<i>${preview}</i>`,
-    {
-      parse_mode: "HTML",
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "✅ Send", callback_data: "admin_msg_confirm" }, { text: "❌ Cancel", callback_data: "admin_msg_cancel" }],
-        ],
-      },
-    }
-  );
-}
-
-async function executeMessageUser(ctx: Context, state: AdminFlowState) {
-  await ctx.answerCbQuery().catch(() => { });
-  adminStates.delete(ctx.from!.id);
-
-  const userId = state.data["userId"] as string;
-  const msgText = state.data["message"] as string | undefined;
-  const photo = state.data["photo"] as string | undefined;
-
   try {
-    if (photo) {
-      await ctx.telegram.sendPhoto(Number(userId), photo, { caption: msgText, parse_mode: "HTML" });
-    } else if (msgText) {
-      await sendDirectMessage(Number(userId), msgText);
-    }
-    await sendAdminMessage(ctx, `✅ Message delivered to user <code>${userId}</code>`, { parse_mode: "HTML" });
+    await sendDirectMessage(Number(userId), text);
+    await sendTempMessage(ctx, `✅ Message delivered to <code>${userId}</code>`, { parse_mode: "HTML" });
   } catch {
-    await sendAdminMessage(ctx, `❌ Failed to deliver message to user <code>${userId}</code>. User may have blocked the bot.`, { parse_mode: "HTML" });
+    await sendTempMessage(ctx, `✗ Failed to deliver to <code>${userId}</code> — may have blocked the bot.`, { parse_mode: "HTML" });
   }
 }
 
-// ─── Gift Premium Flow ────────────────────────────────────────────────────────
-
-async function startGiftPremium(ctx: Context) {
-  adminStates.delete(ctx.from!.id);
-  await ctx.answerCbQuery().catch(() => { });
-  adminStates.set(ctx.from!.id, { step: "GIFT_USER_ID", data: {} });
-  await sendAdminMessage(ctx,
-    `🎁 <b>Gift Premium</b>\n\nEnter the user's Telegram ID:`,
-    { parse_mode: "HTML" }
-  );
-}
-
-async function giftUserIdReceived(ctx: Context, userId: string) {
-  adminStates.set(ctx.from!.id, { step: "GIFT_DURATION", data: { userId } });
-  await sendAdminMessage(ctx,
-    `🎁 Gift premium to user <code>${userId}</code>\n\nSelect duration:`,
-    {
-      parse_mode: "HTML",
-      reply_markup: {
-        inline_keyboard: [
-          SUBSCRIPTION_PLANS.slice(0, 3).map(p => ({ text: p.label, callback_data: `admin_gift_dur_${p.id}` })),
-          SUBSCRIPTION_PLANS.slice(3).map(p => ({ text: p.label, callback_data: `admin_gift_dur_${p.id}` })),
-          [{ text: "❌ Cancel", callback_data: "admin_gift_cancel" }],
-        ],
-      },
-    }
-  );
-}
-
-async function giftDurationSelected(ctx: Context, planId: string) {
-  await ctx.answerCbQuery().catch(() => { });
-  const state = adminStates.get(ctx.from!.id);
-  if (!state) return;
-
-  const plan = SUBSCRIPTION_PLANS.find(p => p.id === planId);
-  if (!plan) return;
-
+async function executeMessageUserPhoto(ctx: Context, state: AdminFlowState, fileId: string, caption?: string) {
   const userId = state.data["userId"] as string;
-  adminStates.set(ctx.from!.id, { step: "GIFT_CONFIRM", data: { userId, planId, planLabel: plan.label } });
-
-  await sendAdminMessage(ctx,
-    `🎁 <b>Confirm Gift</b>\n\nUser: <code>${userId}</code>\nDuration: <b>${plan.label}</b>\n\nProceed?`,
-    {
-      parse_mode: "HTML",
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "✅ Gift Premium", callback_data: "admin_gift_confirm" }, { text: "❌ Cancel", callback_data: "admin_gift_cancel" }],
-        ],
-      },
-    }
-  );
-}
-
-async function executeGiftPremium(ctx: Context, state: AdminFlowState) {
-  await ctx.answerCbQuery().catch(() => { });
-  adminStates.delete(ctx.from!.id);
-
-  const userId = state.data["userId"] as string;
-  const planId = state.data["planId"] as string;
-  const plan = SUBSCRIPTION_PLANS.find(p => p.id === planId);
-  if (!plan) return;
-
-  const now = new Date();
-  const expiresAt = new Date(now.getTime() + plan.durationDays * 24 * 60 * 60 * 1000);
-
-  await db.insert(subscriptionsTable).values({
-    telegramId: userId,
-    plan: plan.id,
-    durationDays: String(plan.durationDays),
-    priceUsd: "0",
-    solAmount: "0",
-    status: "active",
-    startsAt: now,
-    expiresAt,
-  });
-
-  await sendAdminMessage(ctx,
-    `✅ <b>Premium Gifted</b>\n\nUser <code>${userId}</code> now has <b>${plan.label}</b> premium until ${expiresAt.toLocaleDateString()}.`,
-    { parse_mode: "HTML" }
-  );
-
-  await sendDirectMessage(Number(userId),
-    `🎁 <b>Premium Gift Received!</b>\n\nYou've been granted <b>${plan.label}</b> premium access!\nExpires: <b>${expiresAt.toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" })}</b>\n\nAll premium features are now unlocked. Tap /menu to continue.`
-  );
-}
-
-// ─── Manage Subscriptions ─────────────────────────────────────────────────────
-
-async function showManageSubscriptions(ctx: Context) {
-  await ctx.answerCbQuery().catch(() => { });
-  adminStates.delete(ctx.from!.id);
-  await sendAdminMessage(ctx,
-    `💎 <b>Manage Subscriptions</b>`,
-    {
-      parse_mode: "HTML",
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "➕ Add Premium Manually", callback_data: "admin_sub_add" }],
-          [{ text: "➖ Remove Premium", callback_data: "admin_sub_remove" }],
-          [{ text: "⏳ Extend Subscription", callback_data: "admin_sub_extend" }],
-          [{ text: "🎁 Run Promo Campaign", callback_data: "admin_promo_campaign" }],
-          [{ text: "🔙 Back", callback_data: "admin_panel" }],
-        ],
-      },
-    }
-  );
-}
-
-async function startSubAdd(ctx: Context) {
-  await ctx.answerCbQuery().catch(() => { });
-  adminStates.set(ctx.from!.id, { step: "SUB_ADD_USER", data: {} });
-  await sendAdminMessage(ctx, `➕ <b>Add Premium</b>\n\nEnter user Telegram ID:`, { parse_mode: "HTML" });
-}
-
-async function startSubRemove(ctx: Context) {
-  await ctx.answerCbQuery().catch(() => { });
-  adminStates.set(ctx.from!.id, { step: "SUB_REMOVE_USER", data: {} });
-  await sendAdminMessage(ctx, `➖ <b>Remove Premium</b>\n\nEnter user Telegram ID:`, { parse_mode: "HTML" });
-}
-
-async function startSubExtend(ctx: Context) {
-  await ctx.answerCbQuery().catch(() => { });
-  adminStates.set(ctx.from!.id, { step: "SUB_EXTEND_USER", data: {} });
-  await sendAdminMessage(ctx, `⏳ <b>Extend Subscription</b>\n\nEnter user Telegram ID:`, { parse_mode: "HTML" });
-}
-
-// ─── Promo Campaign Flow ──────────────────────────────────────────────────────
-
-async function startPromoCampaign(ctx: Context) {
-  await ctx.answerCbQuery().catch(() => { });
-  adminStates.delete(ctx.from!.id);
-  await sendAdminMessage(ctx,
-    `🎁 <b>Promo Campaign</b>\n\nSelect target audience:`,
-    {
-      parse_mode: "HTML",
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "👥 All Users", callback_data: "admin_promo_t_all" }],
-          [{ text: "🆓 Free Users", callback_data: "admin_promo_t_free" }],
-          [{ text: "💎 Premium Users", callback_data: "admin_promo_t_premium" }],
-          [{ text: "❌ Cancel", callback_data: "admin_promo_cancel" }],
-        ],
-      },
-    }
-  );
-}
-
-async function promoTargetSelected(ctx: Context, target: string) {
-  await ctx.answerCbQuery().catch(() => { });
-  adminStates.set(ctx.from!.id, { step: "PROMO_DURATION", data: { target } });
-  await sendAdminMessage(ctx,
-    `🎁 <b>Promo Duration</b>\n\nSelect how long to grant premium:`,
-    {
-      parse_mode: "HTML",
-      reply_markup: {
-        inline_keyboard: [
-          [
-            { text: "3 Days", callback_data: "admin_promo_d_3" },
-            { text: "7 Days", callback_data: "admin_promo_d_7" },
-          ],
-          [
-            { text: "14 Days", callback_data: "admin_promo_d_14" },
-            { text: "30 Days", callback_data: "admin_promo_d_30" },
-          ],
-          [{ text: "⌨️ Custom Days", callback_data: "admin_promo_d_custom" }],
-          [{ text: "❌ Cancel", callback_data: "admin_promo_cancel" }],
-        ],
-      },
-    }
-  );
-}
-
-async function promoDurationSelected(ctx: Context, days: number | "custom") {
-  await ctx.answerCbQuery().catch(() => { });
-  const state = adminStates.get(ctx.from!.id);
-  if (!state) return;
-
-  if (days === "custom") {
-    adminStates.set(ctx.from!.id, { ...state, step: "PROMO_CUSTOM_DAYS" });
-    await sendAdminMessage(ctx, `⌨️ Enter number of days for the promo:`, { parse_mode: "HTML" });
-    return;
+  try {
+    await ctx.telegram.sendPhoto(Number(userId), fileId, { caption, parse_mode: "HTML" });
+    await sendTempMessage(ctx, `✅ Photo delivered to <code>${userId}</code>`, { parse_mode: "HTML" });
+  } catch {
+    await sendTempMessage(ctx, `✗ Failed to deliver to <code>${userId}</code>`, { parse_mode: "HTML" });
   }
-
-  adminStates.set(ctx.from!.id, { ...state, step: "PROMO_NAME", data: { ...state.data, days } });
-  await sendAdminMessage(ctx,
-    `🎁 <b>Campaign Name (optional)</b>\n\nEnter a name (e.g. "Christmas Promo") or type <b>skip</b> to continue:`,
-    { parse_mode: "HTML" }
-  );
 }
+
+// ─── Promo Campaign ───────────────────────────────────────────────────────────
 
 async function promoNameReceived(ctx: Context, state: AdminFlowState, name: string) {
   const target = state.data["target"] as string;
   const days = state.data["days"] as number;
   const campaignName = name.toLowerCase() === "skip" ? null : name;
-  const targetLabel = target === "all" ? "👥 All Users" : target === "free" ? "🆓 Free Users" : "💎 Premium Users";
+  const targetLabel = target === "all" ? "All Users" : target === "free" ? "Free Users" : "Premium Users";
 
   adminStates.set(ctx.from!.id, { step: "PROMO_CONFIRM", data: { ...state.data, campaignName } });
-  await sendAdminMessage(ctx,
-    `⚠️ <b>Run Promotion?</b>\n\nTarget: ${targetLabel}\nDuration: <b>${days} days</b>\n${campaignName ? `Campaign: <b>${campaignName}</b>\n` : ""}` +
-    `\nThis will grant premium to all users in the selected group.\nExisting longer subscriptions will be extended, not overridden.`,
+  await sendTempMessage(ctx,
+    `⚠️ <b>Run Promotion?</b>\n\n${SEP}\nTarget: <b>${targetLabel}</b>\nDuration: <b>${days} days</b>\n${campaignName ? `Campaign: <b>${campaignName}</b>\n` : ""}${SEP}\n\nGrants premium to all users in the selected group.`,
     {
       parse_mode: "HTML",
       reply_markup: {
-        inline_keyboard: [
-          [{ text: "✅ Run Promo", callback_data: "admin_promo_confirm" }, { text: "❌ Cancel", callback_data: "admin_promo_cancel" }],
-        ],
+        inline_keyboard: [[
+          { text: "✅ Run Promo", callback_data: "admin_promo_confirm" },
+          { text: "✕ Cancel", callback_data: "admin_promo_cancel" },
+        ]],
       },
     }
   );
 }
 
 async function executePromoCampaign(ctx: Context, state: AdminFlowState) {
-  await ctx.answerCbQuery("🎁 Running promo...").catch(() => { });
+  await ctx.answerCbQuery("Running promo...").catch(() => { });
   adminStates.delete(ctx.from!.id);
+  try { await ctx.deleteMessage(); } catch { }
 
   const target = state.data["target"] as string;
   const days = state.data["days"] as number;
   const now = new Date();
 
   let targetIds: string[] = [];
-  if (target === "all") {
-    const users = await getAllUsers();
-    targetIds = users.map(u => u.telegramId);
-  } else if (target === "free") {
-    targetIds = await getFreeUserIds();
-  } else {
-    targetIds = await getPremiumUserIds();
-  }
+  if (target === "all") { const u = await getAllUsers(); targetIds = u.map(u => u.telegramId); }
+  else if (target === "free") { targetIds = await getFreeUserIds(); }
+  else { targetIds = await getPremiumUserIds(); }
 
-  let granted = 0;
-  let extended = 0;
-  let failed = 0;
-
+  let granted = 0; let extended = 0; let failed = 0;
   for (const uid of targetIds) {
     try {
+      const newExpiry = new Date(now.getTime() + days * 24 * 60 * 60 * 1000);
       const existingSubs = await db.select().from(subscriptionsTable)
         .where(and(eq(subscriptionsTable.telegramId, uid), eq(subscriptionsTable.status, "active"), gt(subscriptionsTable.expiresAt, now)));
-
-      const newExpiry = new Date(now.getTime() + days * 24 * 60 * 60 * 1000);
-
       if (existingSubs.length > 0) {
         const currentExpiry = new Date(existingSubs[0]!.expiresAt!);
         if (newExpiry > currentExpiry) {
-          await db.update(subscriptionsTable)
-            .set({ expiresAt: newExpiry })
-            .where(eq(subscriptionsTable.id, existingSubs[0]!.id));
+          await db.update(subscriptionsTable).set({ expiresAt: newExpiry }).where(eq(subscriptionsTable.id, existingSubs[0]!.id));
           extended++;
         }
       } else {
         await db.insert(subscriptionsTable).values({
-          telegramId: uid,
-          plan: "promo",
-          durationDays: String(days),
-          priceUsd: "0",
-          solAmount: "0",
-          status: "active",
-          startsAt: now,
-          expiresAt: newExpiry,
+          telegramId: uid, plan: "promo", durationDays: String(days),
+          priceUsd: "0", solAmount: "0", status: "active", startsAt: now, expiresAt: newExpiry,
         });
         granted++;
       }
-
       await sendDirectMessage(Number(uid),
-        `🎁 <b>You've received a promotional premium!</b>\n\nPremium access has been activated until <b>${newExpiry.toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" })}</b>.\n\nAll premium features are unlocked. Tap /menu to explore.`
+        `<b>Promotional Premium Activated</b>\n\nPremium access is active until <b>${newExpiry.toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" })}</b>.\n\nTap /menu to explore all features.`
       );
       await sleep(BROADCAST_DELAY_MS);
-    } catch {
-      failed++;
-    }
+    } catch { failed++; }
   }
 
-  await sendAdminMessage(ctx,
-    `✅ <b>Promo Complete</b>\n\nGranted: <b>${granted}</b> users\nExtended: <b>${extended}</b> users\nFailed: <b>${failed}</b>`,
+  await sendTempMessage(ctx,
+    `✅ <b>Promo Complete</b>\n\n${SEP}\nGranted: <b>${granted}</b>\nExtended: <b>${extended}</b>\nFailed: <b>${failed}</b>\n${SEP}`,
     { parse_mode: "HTML" }
   );
 }
 
-// ─── Stats ────────────────────────────────────────────────────────────────────
-
-async function showStats(ctx: Context) {
-  await ctx.answerCbQuery().catch(() => { });
-  const stats = await getStats();
-  await sendAdminMessage(ctx,
-    `📊 <b>Bot Statistics</b>\n\n` +
-    `━━━━━━━━━━━━━━━━━\n` +
-    `👥 Total Users: <b>${stats.total}</b>\n` +
-    `💎 Premium Users: <b>${stats.premium}</b>\n` +
-    `🆓 Free Users: <b>${stats.free}</b>\n` +
-    `⛔ Banned: <b>${stats.banned}</b>\n` +
-    `📥 Total Deposited: <b>${stats.totalDeposits.toFixed(4)} SOL</b>\n` +
-    `━━━━━━━━━━━━━━━━━`,
-    { parse_mode: "HTML" }
-  );
-}
-
-// ─── System Settings ──────────────────────────────────────────────────────────
-
-async function showSystemSettings(ctx: Context) {
-  await ctx.answerCbQuery().catch(() => { });
-  await sendAdminMessage(ctx,
-    `⚙️ <b>System Settings</b>\n\n` +
-    `📬 Broadcast delay: <b>${BROADCAST_DELAY_MS}ms</b>\n` +
-    `🗑 Admin msg auto-delete: <b>30 min</b>\n` +
-    `🤖 Bot status: <b>Running</b>`,
-    {
-      parse_mode: "HTML",
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "🔙 Back to Panel", callback_data: "admin_panel" }],
-        ],
-      },
-    }
-  );
-}
-
-// ─── Text Input Handler (called from bot.ts) ──────────────────────────────────
-
-export async function handleAdminTextInput(ctx: Context, text: string): Promise<boolean> {
-  const adminId = ctx.from!.id;
-  const state = adminStates.get(adminId);
-  if (!state) return false;
-
-  switch (state.step) {
-    case "BROADCAST_MESSAGE":
-      await broadcastMessageReceived(ctx, state, text);
-      adminStates.delete(adminId);
-      return true;
-
-    case "MSG_USER_ID":
-      await messageUserIdReceived(ctx, text.trim());
-      return true;
-
-    case "MSG_USER_MESSAGE":
-      await messageUserMessageReceived(ctx, state, text);
-      adminStates.delete(adminId);
-      return true;
-
-    case "GIFT_USER_ID":
-      await giftUserIdReceived(ctx, text.trim());
-      return true;
-
-    case "SUB_ADD_USER": {
-      adminStates.set(adminId, { step: "SUB_ADD_PLAN", data: { userId: text.trim() } });
-      await sendAdminMessage(ctx,
-        `➕ Select plan for user <code>${text.trim()}</code>:`,
-        {
-          parse_mode: "HTML",
-          reply_markup: {
-            inline_keyboard: [
-              SUBSCRIPTION_PLANS.slice(0, 3).map(p => ({ text: p.label, callback_data: `admin_sub_plan_${p.id}` })),
-              SUBSCRIPTION_PLANS.slice(3).map(p => ({ text: p.label, callback_data: `admin_sub_plan_${p.id}` })),
-              [{ text: "❌ Cancel", callback_data: "admin_manage_subs" }],
-            ],
-          },
-        }
-      );
-      return true;
-    }
-
-    case "SUB_REMOVE_USER": {
-      const userId = text.trim();
-      const now = new Date();
-      await db.update(subscriptionsTable)
-        .set({ status: "cancelled" })
-        .where(and(eq(subscriptionsTable.telegramId, userId), eq(subscriptionsTable.status, "active")));
-      adminStates.delete(adminId);
-      await sendAdminMessage(ctx, `✅ Premium removed for user <code>${userId}</code>`, { parse_mode: "HTML" });
-      await sendDirectMessage(Number(userId), `ℹ️ Your premium subscription has been deactivated.`);
-      return true;
-    }
-
-    case "SUB_EXTEND_USER": {
-      adminStates.set(adminId, { step: "SUB_EXTEND_PLAN", data: { userId: text.trim() } });
-      await sendAdminMessage(ctx,
-        `⏳ Select extension duration for user <code>${text.trim()}</code>:`,
-        {
-          parse_mode: "HTML",
-          reply_markup: {
-            inline_keyboard: [
-              SUBSCRIPTION_PLANS.slice(0, 3).map(p => ({ text: p.label, callback_data: `admin_ext_plan_${p.id}` })),
-              SUBSCRIPTION_PLANS.slice(3).map(p => ({ text: p.label, callback_data: `admin_ext_plan_${p.id}` })),
-              [{ text: "❌ Cancel", callback_data: "admin_manage_subs" }],
-            ],
-          },
-        }
-      );
-      return true;
-    }
-
-    case "PROMO_CUSTOM_DAYS": {
-      const days = parseInt(text);
-      if (isNaN(days) || days <= 0) {
-        await sendAdminMessage(ctx, `❌ Enter a valid number of days:`, { parse_mode: "HTML" });
-        return true;
-      }
-      const updated = { ...state, step: "PROMO_NAME", data: { ...state.data, days } };
-      adminStates.set(adminId, updated);
-      await sendAdminMessage(ctx,
-        `🎁 Enter a campaign name or type <b>skip</b>:`,
-        { parse_mode: "HTML" }
-      );
-      return true;
-    }
-
-    case "PROMO_NAME":
-      await promoNameReceived(ctx, state, text);
-      return true;
-
-    default:
-      return false;
-  }
-}
-
-// Photo handler for admin flows (broadcast / message user)
-export async function handleAdminPhotoInput(ctx: Context, fileId: string, caption?: string): Promise<boolean> {
-  const adminId = ctx.from!.id;
-  const state = adminStates.get(adminId);
-  if (!state) return false;
-
-  if (state.step === "BROADCAST_MESSAGE") {
-    await broadcastMessageReceived(ctx, state, caption, fileId);
-    adminStates.delete(adminId);
-    return true;
-  }
-  if (state.step === "MSG_USER_MESSAGE") {
-    await messageUserMessageReceived(ctx, state, caption, fileId);
-    adminStates.delete(adminId);
-    return true;
-  }
-  return false;
-}
-
-// ─── Register All Admin Control Actions ──────────────────────────────────────
+// ─── Register All Admin Control Commands ──────────────────────────────────────
 
 export function registerAdminControlCommands(bot: Telegraf): void {
 
-  // /admin command — panel for admin, "invalid command" for users
+  // /admin — for admins shows panel; for users shows nothing
   bot.command("admin", async (ctx) => {
     if (!isAdmin(ctx.from.id)) {
       await ctx.reply("❌ Invalid command.").catch(() => { });
       return;
     }
-    await showAdminPanel(ctx);
+    await showAdminPanelFromCommand(ctx);
   });
 
-  // Panel navigation
+  // Back to panel (from sub-screens)
   bot.action("admin_panel", async (ctx) => {
     if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
     await ctx.answerCbQuery();
-    await showAdminPanel(ctx);
+    await editToPanel(ctx);
   });
 
   bot.action("admin_close", async (ctx) => {
     await ctx.answerCbQuery("Closed");
+    adminPanelMsgIds.delete(ctx.from!.id);
     try { await ctx.deleteMessage(); } catch { }
   });
 
-  // ── Broadcast ──
+  // ── Broadcast ──────────────────────────────────────────────────────────────
+
   bot.action("admin_broadcast", async (ctx) => {
     if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
-    await startBroadcast(ctx);
+    await ctx.answerCbQuery();
+    adminStates.delete(ctx.from!.id);
+    await ctx.editMessageText(
+      `📢 <b>Broadcast</b>\n\n${SEP}\nSelect target audience:\n${SEP}`,
+      {
+        parse_mode: "HTML",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "👥 All Users", callback_data: "admin_bc_all" }],
+            [{ text: "✦ Premium Users", callback_data: "admin_bc_premium" }],
+            [{ text: "◎ Free Users", callback_data: "admin_bc_free" }],
+            [{ text: "← Back", callback_data: "admin_panel" }],
+          ],
+        },
+      }
+    );
   });
 
   bot.action("admin_bc_all", async (ctx) => {
     if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
-    await broadcastAudienceSelected(ctx, "all");
+    await ctx.answerCbQuery();
+    adminStates.set(ctx.from!.id, { step: "BROADCAST_MESSAGE", data: { audience: "all" } });
+    await ctx.editMessageText(`📢 <b>Broadcast to All Users</b>\n\nSend your message now (text or photo):`, { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "✕ Cancel", callback_data: "admin_bc_cancel" }]] } });
   });
 
   bot.action("admin_bc_premium", async (ctx) => {
     if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
-    await broadcastAudienceSelected(ctx, "premium");
+    await ctx.answerCbQuery();
+    adminStates.set(ctx.from!.id, { step: "BROADCAST_MESSAGE", data: { audience: "premium" } });
+    await ctx.editMessageText(`📢 <b>Broadcast to Premium Users</b>\n\nSend your message now (text or photo):`, { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "✕ Cancel", callback_data: "admin_bc_cancel" }]] } });
   });
 
   bot.action("admin_bc_free", async (ctx) => {
     if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
-    await broadcastAudienceSelected(ctx, "free");
+    await ctx.answerCbQuery();
+    adminStates.set(ctx.from!.id, { step: "BROADCAST_MESSAGE", data: { audience: "free" } });
+    await ctx.editMessageText(`📢 <b>Broadcast to Free Users</b>\n\nSend your message now (text or photo):`, { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "✕ Cancel", callback_data: "admin_bc_cancel" }]] } });
   });
 
   bot.action("admin_bc_confirm", async (ctx) => {
@@ -743,21 +507,22 @@ export function registerAdminControlCommands(bot: Telegraf): void {
   bot.action("admin_bc_cancel", async (ctx) => {
     if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
     adminStates.delete(ctx.from!.id);
-    await ctx.answerCbQuery("Broadcast cancelled");
+    await ctx.answerCbQuery("Cancelled");
     try { await ctx.deleteMessage(); } catch { }
+    await showAdminPanelFromCommand(ctx);
   });
 
-  // ── Message User ──
+  // ── Message User ───────────────────────────────────────────────────────────
+
   bot.action("admin_msg_user", async (ctx) => {
     if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
-    await startMessageUser(ctx);
-  });
-
-  bot.action("admin_msg_confirm", async (ctx) => {
-    if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
-    const state = adminStates.get(ctx.from!.id);
-    if (!state) return void ctx.answerCbQuery("No pending message");
-    await executeMessageUser(ctx, state);
+    await ctx.answerCbQuery();
+    adminStates.delete(ctx.from!.id);
+    adminStates.set(ctx.from!.id, { step: "MSG_USER_ID", data: {} });
+    await ctx.editMessageText(
+      `👤 <b>Message User</b>\n\n${SEP}\nEnter the user's Telegram ID:\n${SEP}`,
+      { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "← Back", callback_data: "admin_panel" }]] } }
+    );
   });
 
   bot.action("admin_msg_cancel", async (ctx) => {
@@ -767,22 +532,66 @@ export function registerAdminControlCommands(bot: Telegraf): void {
     try { await ctx.deleteMessage(); } catch { }
   });
 
-  // ── Gift Premium ──
+  // ── Gift Premium ───────────────────────────────────────────────────────────
+
   bot.action("admin_gift_premium", async (ctx) => {
     if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
-    await startGiftPremium(ctx);
+    await ctx.answerCbQuery();
+    adminStates.delete(ctx.from!.id);
+    adminStates.set(ctx.from!.id, { step: "GIFT_USER_ID", data: {} });
+    await ctx.editMessageText(
+      `🎁 <b>Gift Premium</b>\n\n${SEP}\nEnter the user's Telegram ID:\n${SEP}`,
+      { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "← Back", callback_data: "admin_panel" }]] } }
+    );
   });
 
   bot.action(/^admin_gift_dur_(.+)$/, async (ctx) => {
     if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
-    await giftDurationSelected(ctx, ctx.match[1]!);
+    await ctx.answerCbQuery();
+    const state = adminStates.get(ctx.from!.id);
+    if (!state) return;
+    const planId = ctx.match[1]!;
+    const plan = SUBSCRIPTION_PLANS.find(p => p.id === planId);
+    if (!plan) return;
+    const userId = state.data["userId"] as string;
+    adminStates.set(ctx.from!.id, { step: "GIFT_CONFIRM", data: { userId, planId, planLabel: plan.label } });
+    try { await ctx.deleteMessage(); } catch { }
+    await sendTempMessage(ctx,
+      `🎁 <b>Confirm Gift</b>\n\n${SEP}\nUser: <code>${userId}</code>\nDuration: <b>${plan.label}</b>\n${SEP}`,
+      {
+        parse_mode: "HTML",
+        reply_markup: {
+          inline_keyboard: [[
+            { text: "✅ Confirm", callback_data: "admin_gift_confirm" },
+            { text: "✕ Cancel", callback_data: "admin_gift_cancel" },
+          ]],
+        },
+      }
+    );
   });
 
   bot.action("admin_gift_confirm", async (ctx) => {
     if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
+    await ctx.answerCbQuery("Gifting...");
     const state = adminStates.get(ctx.from!.id);
-    if (!state) return void ctx.answerCbQuery();
-    await executeGiftPremium(ctx, state);
+    if (!state) return;
+    adminStates.delete(ctx.from!.id);
+
+    const userId = state.data["userId"] as string;
+    const planId = state.data["planId"] as string;
+    const plan = SUBSCRIPTION_PLANS.find(p => p.id === planId);
+    if (!plan) return;
+
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + plan.durationDays * 24 * 60 * 60 * 1000);
+    await db.insert(subscriptionsTable).values({
+      telegramId: userId, plan: plan.id, durationDays: String(plan.durationDays),
+      priceUsd: "0", solAmount: "0", status: "active", startsAt: now, expiresAt,
+    });
+    await sendDirectMessage(Number(userId),
+      `<b>Premium Gift Received</b>\n\nYou've been granted <b>${plan.label}</b> premium access.\nExpires: <b>${expiresAt.toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" })}</b>\n\nAll premium features are now unlocked. Tap /menu to continue.`
+    );
+    try { await ctx.editMessageText(`✅ <b>${plan.label}</b> gifted to <code>${userId}</code> until ${expiresAt.toLocaleDateString()}`, { parse_mode: "HTML" }); } catch { }
   });
 
   bot.action("admin_gift_cancel", async (ctx) => {
@@ -792,25 +601,48 @@ export function registerAdminControlCommands(bot: Telegraf): void {
     try { await ctx.deleteMessage(); } catch { }
   });
 
-  // ── Manage Subscriptions ──
+  // ── Manage Subscriptions ───────────────────────────────────────────────────
+
   bot.action("admin_manage_subs", async (ctx) => {
     if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
-    await showManageSubscriptions(ctx);
+    await ctx.answerCbQuery();
+    adminStates.delete(ctx.from!.id);
+    await ctx.editMessageText(
+      `✦  <b>Manage Subscriptions</b>\n\n${SEP}\nAdd, remove, extend, or run promos.\n${SEP}`,
+      {
+        parse_mode: "HTML",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "➕ Add Premium", callback_data: "admin_sub_add" }],
+            [{ text: "✕ Remove Premium", callback_data: "admin_sub_remove" }],
+            [{ text: "⏳ Extend Subscription", callback_data: "admin_sub_extend" }],
+            [{ text: "🎁 Run Promo Campaign", callback_data: "admin_promo_campaign" }],
+            [{ text: "← Back", callback_data: "admin_panel" }],
+          ],
+        },
+      }
+    );
   });
 
   bot.action("admin_sub_add", async (ctx) => {
     if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
-    await startSubAdd(ctx);
+    await ctx.answerCbQuery();
+    adminStates.set(ctx.from!.id, { step: "SUB_ADD_USER", data: {} });
+    await ctx.editMessageText(`➕ <b>Add Premium</b>\n\n${SEP}\nEnter user Telegram ID:\n${SEP}`, { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "← Back", callback_data: "admin_manage_subs" }]] } });
   });
 
   bot.action("admin_sub_remove", async (ctx) => {
     if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
-    await startSubRemove(ctx);
+    await ctx.answerCbQuery();
+    adminStates.set(ctx.from!.id, { step: "SUB_REMOVE_USER", data: {} });
+    await ctx.editMessageText(`✕ <b>Remove Premium</b>\n\n${SEP}\nEnter user Telegram ID:\n${SEP}`, { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "← Back", callback_data: "admin_manage_subs" }]] } });
   });
 
   bot.action("admin_sub_extend", async (ctx) => {
     if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
-    await startSubExtend(ctx);
+    await ctx.answerCbQuery();
+    adminStates.set(ctx.from!.id, { step: "SUB_EXTEND_USER", data: {} });
+    await ctx.editMessageText(`⏳ <b>Extend Subscription</b>\n\n${SEP}\nEnter user Telegram ID:\n${SEP}`, { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "← Back", callback_data: "admin_manage_subs" }]] } });
   });
 
   bot.action(/^admin_sub_plan_(.+)$/, async (ctx) => {
@@ -818,27 +650,21 @@ export function registerAdminControlCommands(bot: Telegraf): void {
     await ctx.answerCbQuery();
     const state = adminStates.get(ctx.from!.id);
     if (!state) return;
-    const planId = ctx.match[1]!;
-    const plan = SUBSCRIPTION_PLANS.find(p => p.id === planId);
+    const plan = SUBSCRIPTION_PLANS.find(p => p.id === ctx.match[1]!);
     if (!plan) return;
     const userId = state.data["userId"] as string;
     const now = new Date();
     const expiresAt = new Date(now.getTime() + plan.durationDays * 24 * 60 * 60 * 1000);
     await db.insert(subscriptionsTable).values({
-      telegramId: userId,
-      plan: plan.id,
-      durationDays: String(plan.durationDays),
-      priceUsd: "0",
-      solAmount: "0",
-      status: "active",
-      startsAt: now,
-      expiresAt,
+      telegramId: userId, plan: plan.id, durationDays: String(plan.durationDays),
+      priceUsd: "0", solAmount: "0", status: "active", startsAt: now, expiresAt,
     });
     adminStates.delete(ctx.from!.id);
-    await sendAdminMessage(ctx, `✅ Added <b>${plan.label}</b> premium for user <code>${userId}</code> until ${expiresAt.toLocaleDateString()}`, { parse_mode: "HTML" });
     await sendDirectMessage(Number(userId),
-      `💎 <b>Premium Activated!</b>\n\nYou have been granted <b>${plan.label}</b> premium access until <b>${expiresAt.toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" })}</b>.\n\nTap /menu to get started.`
+      `<b>Premium Activated</b>\n\n<b>${plan.label}</b> premium access granted.\nExpires: <b>${expiresAt.toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" })}</b>\n\nTap /menu to get started.`
     );
+    try { await ctx.deleteMessage(); } catch { }
+    await sendTempMessage(ctx, `✅ Added <b>${plan.label}</b> for <code>${userId}</code> until ${expiresAt.toLocaleDateString()}`, { parse_mode: "HTML" });
   });
 
   bot.action(/^admin_ext_plan_(.+)$/, async (ctx) => {
@@ -846,8 +672,7 @@ export function registerAdminControlCommands(bot: Telegraf): void {
     await ctx.answerCbQuery();
     const state = adminStates.get(ctx.from!.id);
     if (!state) return;
-    const planId = ctx.match[1]!;
-    const plan = SUBSCRIPTION_PLANS.find(p => p.id === planId);
+    const plan = SUBSCRIPTION_PLANS.find(p => p.id === ctx.match[1]!);
     if (!plan) return;
     const userId = state.data["userId"] as string;
     const now = new Date();
@@ -864,30 +689,68 @@ export function registerAdminControlCommands(bot: Telegraf): void {
       });
     }
     adminStates.delete(ctx.from!.id);
-    await sendAdminMessage(ctx, `✅ Subscription extended by <b>${plan.label}</b> for user <code>${userId}</code>. Expires: ${newExpiry.toLocaleDateString()}`, { parse_mode: "HTML" });
     await sendDirectMessage(Number(userId),
-      `⏳ <b>Subscription Extended!</b>\n\nYour premium has been extended. New expiry: <b>${newExpiry.toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" })}</b>.`
+      `<b>Subscription Extended</b>\n\nNew expiry: <b>${newExpiry.toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" })}</b>.`
     );
+    try { await ctx.deleteMessage(); } catch { }
+    await sendTempMessage(ctx, `✅ Extended by <b>${plan.label}</b> for <code>${userId}</code>. Expires: ${newExpiry.toLocaleDateString()}`, { parse_mode: "HTML" });
   });
 
-  // ── Promo Campaign ──
+  // ── Promo Campaign ─────────────────────────────────────────────────────────
+
   bot.action("admin_promo_campaign", async (ctx) => {
     if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
-    await startPromoCampaign(ctx);
+    await ctx.answerCbQuery();
+    adminStates.delete(ctx.from!.id);
+    await ctx.editMessageText(
+      `🎁 <b>Promo Campaign</b>\n\n${SEP}\nSelect target audience:\n${SEP}`,
+      {
+        parse_mode: "HTML",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "👥 All Users", callback_data: "admin_promo_t_all" }],
+            [{ text: "◎ Free Users", callback_data: "admin_promo_t_free" }],
+            [{ text: "✦ Premium Users", callback_data: "admin_promo_t_premium" }],
+            [{ text: "← Back", callback_data: "admin_manage_subs" }],
+          ],
+        },
+      }
+    );
   });
 
   bot.action(/^admin_promo_t_(.+)$/, async (ctx) => {
     if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
-    await promoTargetSelected(ctx, ctx.match[1]!);
+    await ctx.answerCbQuery();
+    adminStates.set(ctx.from!.id, { step: "PROMO_DURATION", data: { target: ctx.match[1]! } });
+    await ctx.editMessageText(
+      `🎁 <b>Promo Duration</b>\n\n${SEP}\nHow long to grant premium:\n${SEP}`,
+      {
+        parse_mode: "HTML",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "3 Days", callback_data: "admin_promo_d_3" }, { text: "7 Days", callback_data: "admin_promo_d_7" }],
+            [{ text: "14 Days", callback_data: "admin_promo_d_14" }, { text: "30 Days", callback_data: "admin_promo_d_30" }],
+            [{ text: "Custom", callback_data: "admin_promo_d_custom" }],
+            [{ text: "← Back", callback_data: "admin_promo_campaign" }],
+          ],
+        },
+      }
+    );
   });
 
   bot.action(/^admin_promo_d_(\w+)$/, async (ctx) => {
     if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
+    await ctx.answerCbQuery();
+    const state = adminStates.get(ctx.from!.id);
+    if (!state) return;
     const raw = ctx.match[1]!;
     if (raw === "custom") {
-      await promoDurationSelected(ctx, "custom");
+      adminStates.set(ctx.from!.id, { ...state, step: "PROMO_CUSTOM_DAYS" });
+      await ctx.editMessageText(`⌨️ Enter number of days for the promo:`, { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "← Back", callback_data: "admin_promo_campaign" }]] } });
     } else {
-      await promoDurationSelected(ctx, parseInt(raw));
+      const days = parseInt(raw);
+      adminStates.set(ctx.from!.id, { ...state, step: "PROMO_NAME", data: { ...state.data, days } });
+      await ctx.editMessageText(`Campaign name? (or type <b>skip</b> to continue):`, { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "← Back", callback_data: "admin_promo_campaign" }]] } });
     }
   });
 
@@ -905,14 +768,96 @@ export function registerAdminControlCommands(bot: Telegraf): void {
     try { await ctx.deleteMessage(); } catch { }
   });
 
-  // ── Stats & Settings ──
+  // ── Stats & Settings ───────────────────────────────────────────────────────
+
   bot.action("admin_view_stats", async (ctx) => {
     if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
-    await showStats(ctx);
+    await ctx.answerCbQuery();
+    const stats = await getStats();
+    await ctx.editMessageText(
+      `▣  <b>Bot Statistics</b>\n\n` +
+      `${SEP}\n` +
+      `Total Users:    <b>${stats.total}</b>\n` +
+      `Premium Users:  <b>${stats.premium}</b>\n` +
+      `Free Users:     <b>${stats.free}</b>\n` +
+      `Banned:         <b>${stats.banned}</b>\n` +
+      `Total Deposits: <b>${stats.totalDeposits.toFixed(4)} SOL</b>\n` +
+      `${SEP}`,
+      {
+        parse_mode: "HTML",
+        reply_markup: { inline_keyboard: [[{ text: "← Back", callback_data: "admin_panel" }]] },
+      }
+    );
   });
 
   bot.action("admin_system_settings", async (ctx) => {
     if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
-    await showSystemSettings(ctx);
+    await ctx.answerCbQuery();
+    await ctx.editMessageText(
+      `⚙  <b>System Settings</b>\n\n` +
+      `${SEP}\n` +
+      `Broadcast delay:  <b>${BROADCAST_DELAY_MS}ms</b>\n` +
+      `Bot status:       <b>Running</b>\n` +
+      `${SEP}`,
+      {
+        parse_mode: "HTML",
+        reply_markup: { inline_keyboard: [[{ text: "← Back", callback_data: "admin_panel" }]] },
+      }
+    );
+  });
+
+  // ── Inline pending lists (within admin panel message) ─────────────────────
+
+  bot.action("admin_pending_subs_inline", async (ctx) => {
+    if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
+    await ctx.answerCbQuery();
+    const { getPendingSubscriptions } = await import("../services/subscriptionService");
+    const pending = await getPendingSubscriptions();
+    if (pending.length === 0) {
+      await ctx.editMessageText(
+        `✦  <b>Pending Subscriptions</b>\n\n${SEP}\nNo pending verifications.\n${SEP}`,
+        { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "← Back", callback_data: "admin_panel" }]] } }
+      );
+      return;
+    }
+    const PLAN_LABELS: Record<string, string> = { "7d": "7 Days", "14d": "14 Days", "1m": "1 Month", "3m": "3 Months", "1y": "1 Year" };
+    let listText = `✦  <b>Pending Subscriptions</b>\n\n${SEP}\n`;
+    for (const sub of pending.slice(0, 5)) {
+      listText += `#${sub.id}  <code>${sub.telegramId}</code>  ${PLAN_LABELS[sub.plan] ?? sub.plan}  ($${sub.priceUsd})\n`;
+    }
+    listText += `${SEP}\nUse <code>/approve_sub [id]</code> or <code>/decline_sub [id]</code>`;
+
+    const rows = pending.slice(0, 5).map(sub => ([
+      { text: `✅ #${sub.id}`, callback_data: `admin_approve_sub_${sub.id}` },
+      { text: `✗ #${sub.id}`, callback_data: `admin_decline_sub_prompt_${sub.id}` },
+    ]));
+    rows.push([{ text: "← Back", callback_data: "admin_panel" }]);
+    await ctx.editMessageText(listText, { parse_mode: "HTML", reply_markup: { inline_keyboard: rows } });
+  });
+
+  bot.action("admin_pending_withdrawals_inline", async (ctx) => {
+    if (!isAdmin(ctx.from!.id)) return void ctx.answerCbQuery();
+    await ctx.answerCbQuery();
+    const { withdrawalRequestsTable } = await import("@workspace/db");
+    const { eq: eqFn } = await import("drizzle-orm");
+    const pending = await db.select().from(withdrawalRequestsTable).where(eqFn(withdrawalRequestsTable.status, "pending"));
+    if (pending.length === 0) {
+      await ctx.editMessageText(
+        `⎔  <b>Pending Withdrawals</b>\n\n${SEP}\nNo pending withdrawals.\n${SEP}`,
+        { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "← Back", callback_data: "admin_panel" }]] } }
+      );
+      return;
+    }
+    let listText = `⎔  <b>Pending Withdrawals</b>\n\n${SEP}\n`;
+    for (const wr of pending.slice(0, 5)) {
+      listText += `#${wr.id}  <code>${wr.telegramId}</code>  ${wr.amount} SOL  ${wr.withdrawalType}\n`;
+    }
+    listText += `${SEP}`;
+    const rows = pending.slice(0, 5).map(wr => ([
+      { text: `✅ #${wr.id}`, callback_data: `admin_approve_wr_${wr.id}` },
+      { text: `✗ #${wr.id}`, callback_data: `admin_reject_wr_${wr.id}` },
+    ]));
+    rows.push([{ text: "← Back", callback_data: "admin_panel" }]);
+    await ctx.editMessageText(listText, { parse_mode: "HTML", reply_markup: { inline_keyboard: rows } });
   });
 }
