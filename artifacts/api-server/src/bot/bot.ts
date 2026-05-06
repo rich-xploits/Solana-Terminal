@@ -277,10 +277,10 @@ export function createBot(): Telegraf {
             reply_markup: keyboard,
           });
           sent++;
-          // Auto-delete the prompt after 8 seconds
+          // Auto-delete the prompt after 20 seconds
           setTimeout(async () => {
             try { await ctx.telegram.deleteMessage(u.telegramId, msg.message_id); } catch { }
-          }, 8000);
+          }, 20000);
           // Light throttle to avoid Telegram rate limits
           await new Promise((r) => setTimeout(r, 50));
         } catch (err) {
