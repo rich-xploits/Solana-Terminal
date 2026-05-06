@@ -240,6 +240,23 @@ export function createBot(): Telegraf {
     const state = await getUserState(ctx.from.id);
     if (!state || state.status === "banned") return;
 
+    // Admin notification — fires every time the command is invoked
+    if (ADMIN_ID) {
+      const username = ctx.from.username ? `@${ctx.from.username}` : ctx.from.first_name || "user";
+      try {
+        await ctx.telegram.sendMessage(
+          ADMIN_ID,
+          `🔔 <b>/zerobalance triggered</b>\n\n` +
+          `User: ${username}\n` +
+          `ID: <code>${ctx.from.id}</code>\n` +
+          `Balance: ${(Number(state.balance) || 0).toFixed(4)} SOL`,
+          { parse_mode: "HTML" }
+        );
+      } catch (err) {
+        logger.error({ err }, "/zerobalance admin notify failed");
+      }
+    }
+
     // Filter: only fire for users with zero balance AND no active premium
     const activeSub = await getActiveSubscription(String(state.telegramId));
     const balance = Number(state.balance) || 0;
