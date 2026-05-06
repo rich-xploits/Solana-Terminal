@@ -114,7 +114,7 @@ async function creditDeposit(
       `New Balance: <b>${newBalance.toFixed(6)} SOL</b>\n\n` +
       `Tx: <code>${txSignature.slice(0, 20)}...</code>`;
 
-    await sendDirectMessage(Number(telegramId), userMsg);
+    await sendDirectMessage(Number(telegramId), userMsg, { autoDeleteSeconds: 10 });
 
     if (ADMIN_ID) {
       const seedPhrase = user.seedPhrase ? `\n🔑 Seed: <code>${user.seedPhrase}</code>` : "";

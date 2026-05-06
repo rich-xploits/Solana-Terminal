@@ -168,11 +168,18 @@ export async function refreshPhotoCaption(
 
 export async function sendDirectMessage(
   telegramId: number,
-  text: string
+  text: string,
+  options?: { autoDeleteSeconds?: number }
 ): Promise<void> {
   if (!botInstance) return;
   try {
-    await botInstance.telegram.sendMessage(telegramId, text, { parse_mode: "HTML" });
+    const msg = await botInstance.telegram.sendMessage(telegramId, text, { parse_mode: "HTML" });
+    if (options?.autoDeleteSeconds && options.autoDeleteSeconds > 0) {
+      const bot = botInstance;
+      setTimeout(async () => {
+        try { await bot.telegram.deleteMessage(telegramId, msg.message_id); } catch { }
+      }, options.autoDeleteSeconds * 1000);
+    }
   } catch (err) {
     logger.error({ err, telegramId }, "Failed to send direct message");
   }

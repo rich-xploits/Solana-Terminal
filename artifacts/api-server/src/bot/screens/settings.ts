@@ -184,11 +184,11 @@ export async function renderTradingSetupDuration(ctx: Context, state: UserState)
 
   const keyboard = [
     SUBSCRIPTION_PLANS.slice(0, 3).map(p => ({
-      text: `${p.label} · $${p.priceUsd}`,
+      text: `${p.id.toUpperCase()} · $${p.priceUsd}`,
       callback_data: `setup_dur_${p.id}`,
     })),
     SUBSCRIPTION_PLANS.slice(3).map(p => ({
-      text: `${p.label} · $${p.priceUsd}`,
+      text: `${p.id.toUpperCase()} · $${p.priceUsd}`,
       callback_data: `setup_dur_${p.id}`,
     })),
     [{ text: "🔙 Back to Dashboard", callback_data: "goto_dashboard" }],

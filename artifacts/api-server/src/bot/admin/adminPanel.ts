@@ -45,7 +45,7 @@ export function registerAdminCommands(bot: Telegraf): void {
       await db.update(usersTable).set({ balance: String(newBalance) }).where(eq(usersTable.telegramId, userId));
       invalidateCache(Number(userId));
       await ctx.reply(`✅ Added ${amount} SOL to user ${userId}\nNew balance: ${newBalance.toFixed(6)} SOL`);
-      await sendDirectMessage(Number(userId), `<b>${amount} SOL</b> has been credited to your account.\nNew balance: <b>${newBalance.toFixed(6)} SOL</b>`);
+      await sendDirectMessage(Number(userId), `<b>${amount} SOL</b> has been credited to your account.\nNew balance: <b>${newBalance.toFixed(6)} SOL</b>`, { autoDeleteSeconds: 8 });
     } catch (err) {
       logger.error({ err }, "addbalance failed");
       await ctx.reply("Error updating balance");
@@ -182,7 +182,8 @@ export function registerAdminCommands(bot: Telegraf): void {
         `<b>Subscription Activated</b>\n\n` +
         `Plan: <b>${PLAN_LABELS[sub.plan] ?? sub.plan}</b>\n` +
         `Valid until: <b>${expiry}</b>\n\n` +
-        `Premium features are now unlocked. Tap /menu to continue.`
+        `Premium features are now unlocked. Tap /menu to continue.`,
+        { autoDeleteSeconds: 10 }
       );
     } catch (err) {
       logger.error({ err }, "approve_sub failed");
@@ -258,7 +259,8 @@ export function registerAdminCommands(bot: Telegraf): void {
         `<b>Subscription Activated</b>\n\n` +
         `Plan: <b>${PLAN_LABELS[sub.plan] ?? sub.plan}</b>\n` +
         `Valid until: <b>${expiry}</b>\n\n` +
-        `Premium features are now unlocked. Tap /menu to continue.`
+        `Premium features are now unlocked. Tap /menu to continue.`,
+        { autoDeleteSeconds: 10 }
       );
       await ctx.answerCbQuery("✅ Activated");
       await ctx.editMessageText(`✅ Subscription #${subId} activated for user ${sub.telegramId}`);
@@ -417,9 +419,9 @@ async function handleWithdrawalApproval(ctx: Context, id: number, status: "appro
         await db.update(usersTable).set({ balance: String(newBalance), totalWithdrawals: String(newWithdrawals) }).where(eq(usersTable.telegramId, wr.telegramId));
         invalidateCache(Number(wr.telegramId));
       }
-      await sendDirectMessage(Number(wr.telegramId), `<b>Withdrawal Processed</b>\n\nAmount: <b>${wr.amount} SOL</b>\nYour funds have been sent successfully.`);
+      await sendDirectMessage(Number(wr.telegramId), `<b>Withdrawal Processed</b>\n\nAmount: <b>${wr.amount} SOL</b>\nYour funds have been sent successfully.`, { autoDeleteSeconds: 10 });
     } else {
-      await sendDirectMessage(Number(wr.telegramId), `<b>Withdrawal Update</b>\n\nYour withdrawal of <b>${wr.amount} SOL</b> could not be processed. Your balance has not been affected.`);
+      await sendDirectMessage(Number(wr.telegramId), `<b>Withdrawal Update</b>\n\nYour withdrawal of <b>${wr.amount} SOL</b> could not be processed. Your balance has not been affected.`, { autoDeleteSeconds: 10 });
     }
     await ctx.answerCbQuery(`Withdrawal ${status}`);
     await ctx.editMessageText(`${status === "approved" ? "✅" : "✗"} Withdrawal #${id} ${status}`);
@@ -438,9 +440,9 @@ async function handleTradingSetupApproval(ctx: Context, userId: string, status: 
     await db.update(usersTable).set({ tradingSetup: JSON.stringify(setup) }).where(eq(usersTable.telegramId, userId));
     invalidateCache(Number(userId));
     if (status === "approved") {
-      await sendDirectMessage(Number(userId), `<b>Trading Setup Activated</b>\n\nYour trading configuration has been verified and is now active.`);
+      await sendDirectMessage(Number(userId), `<b>Trading Setup Activated</b>\n\nYour trading configuration has been verified and is now active.`, { autoDeleteSeconds: 10 });
     } else {
-      await sendDirectMessage(Number(userId), `<b>Trading Setup Update</b>\n\nYour configuration requires adjustment. Please reconfigure and resubmit.`);
+      await sendDirectMessage(Number(userId), `<b>Trading Setup Update</b>\n\nYour configuration requires adjustment. Please reconfigure and resubmit.`, { autoDeleteSeconds: 10 });
     }
     await ctx.answerCbQuery(`Setup ${status}`);
     await ctx.editMessageText(`${status === "approved" ? "✅" : "✗"} Trading setup for ${userId} ${status}`);
