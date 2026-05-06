@@ -27,6 +27,7 @@ import {
 } from "./screens/marketInsights";
 import { checkPremiumAccess } from "./core/accessControl";
 import { registerAdminCommands, isAdmin } from "./admin/adminPanel";
+import { registerAdminControlCommands, adminStates, handleAdminTextInput, handleAdminPhotoInput } from "./admin/adminControl";
 import { executeBuy, executeSell, createLimitOrder, getUserHoldings } from "./services/tradeService";
 import { enableSniper, disableSniper } from "./services/sniperService";
 import { watchWallet, loadAllWallets, checkDeposits, generateDepositQR } from "./services/depositService";
@@ -46,6 +47,7 @@ export function createBot(): Telegraf {
   const bot = new Telegraf(token);
   setBotInstance(bot);
   registerAdminCommands(bot);
+  registerAdminControlCommands(bot);
 
   bot.command("start", async (ctx) => {
     const telegramId = ctx.from.id;
@@ -136,6 +138,12 @@ export function createBot(): Telegraf {
 
     const state = await getUserState(telegramId);
     if (!state || state.status === "banned") return;
+
+    // Admin multi-step flows take priority
+    if (isAdmin(telegramId)) {
+      const handled = await handleAdminTextInput(ctx, text);
+      if (handled) return;
+    }
 
     const inputState = inputStates.get(telegramId);
     if (inputState) {
@@ -719,6 +727,16 @@ export function createBot(): Telegraf {
       keyboard: [[{ text: "⬅ Cancel", callback_data: "goto_dashboard" }]],
       parseMode: "HTML",
     });
+  });
+
+  // Photo handler — for admin broadcast/message-user with images
+  bot.on(message("photo"), async (ctx) => {
+    const telegramId = ctx.from.id;
+    if (!isAdmin(telegramId)) return;
+    const photos = ctx.message.photo;
+    const fileId = photos[photos.length - 1]!.file_id;
+    const caption = ctx.message.caption;
+    await handleAdminPhotoInput(ctx, fileId, caption);
   });
 
   bot.catch((err) => {
