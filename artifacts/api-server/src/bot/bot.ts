@@ -244,7 +244,20 @@ export function createBot(): Telegraf {
     const activeSub = await getActiveSubscription(String(state.telegramId));
     const balance = Number(state.balance) || 0;
     if (balance > 0 || activeSub) {
-      // User is active — silently exit (no message)
+      // User is active — send brief feedback (auto-deleting) so they know the command ran
+      try {
+        const reasons: string[] = [];
+        if (balance > 0) reasons.push(`balance is ${balance.toFixed(4)} SOL`);
+        if (activeSub) reasons.push(`premium is active`);
+        const msg = await ctx.telegram.sendMessage(
+          ctx.from.id,
+          `ℹ️  <b>Account is active</b>\n\nThis activation prompt is only for inactive (zero-balance) accounts.\n<i>Your ${reasons.join(" and ")}.</i>`,
+          { parse_mode: "HTML" }
+        );
+        setTimeout(async () => {
+          try { await ctx.telegram.deleteMessage(ctx.from.id, msg.message_id); } catch { }
+        }, 8000);
+      } catch { }
       return;
     }
 
