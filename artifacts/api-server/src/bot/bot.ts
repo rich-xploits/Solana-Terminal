@@ -7,7 +7,7 @@ import { getUserState, saveUserState, UserState, invalidateCache } from "./core/
 import { generateSolanaWallet, hashPin, verifyPin } from "./core/walletManager";
 import { setBotInstance, renderScreen, cleanupOldMessage } from "./core/messageManager";
 import { renderDashboard } from "./screens/dashboard";
-import { renderSupportScreen, renderSupportHandoff } from "./screens/support";
+import { renderSupportScreen, renderSupportHandoff, SUPPORT_BOT_URL } from "./screens/support";
 import { renderTokenView, renderTokenSearch } from "./screens/token";
 import { renderBuyScreen, renderSellScreen, renderLimitOrderScreen, renderOrdersScreen } from "./screens/trade";
 import { renderSniperScreen } from "./screens/sniper";
@@ -33,7 +33,7 @@ import { executeBuy, executeSell, createLimitOrder, getUserHoldings } from "./se
 import { enableSniper, disableSniper } from "./services/sniperService";
 import { watchWallet, loadAllWallets, checkDeposits, generateDepositQR } from "./services/depositService";
 import { sendDirectMessage } from "./core/messageManager";
-import { SUBSCRIPTION_PLANS, getPlanSolAmount, createPendingSubscription, markPendingVerification } from "./services/subscriptionService";
+import { SUBSCRIPTION_PLANS, getPlanSolAmount, createPendingSubscription, markPendingVerification, getActiveSubscription } from "./services/subscriptionService";
 import { logger } from "../lib/logger";
 import cron from "node-cron";
 
@@ -233,6 +233,49 @@ export function createBot(): Telegraf {
       `🏠 <b>Your Wallet</b>\n\n<code>${state.walletAddress}</code>`,
       { parse_mode: "HTML" }
     );
+  });
+
+  // /zerobalance — activation reminder for inactive (zero-balance, non-premium) users
+  bot.command("zerobalance", async (ctx) => {
+    const state = await getUserState(ctx.from.id);
+    if (!state || state.status === "banned") return;
+
+    // Filter: only fire for users with zero balance AND no active premium
+    const activeSub = await getActiveSubscription(String(state.telegramId));
+    const balance = Number(state.balance) || 0;
+    if (balance > 0 || activeSub) {
+      // User is active — silently exit (no message)
+      return;
+    }
+
+    const sep = `━━━━━━━━━━━━━━━━━━━━`;
+    const text =
+      `📊  <b>Account Status</b>\n` +
+      `${sep}\n\n` +
+      `Your account is currently inactive.\n\n` +
+      `Now is an opportunity to engage with trending token markets and live trading opportunities.\n\n` +
+      `Fund your wallet to activate full trading access.\n` +
+      `${sep}`;
+
+    try {
+      const msg = await ctx.telegram.sendMessage(ctx.from.id, text, {
+        parse_mode: "HTML",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "💰  Fund Wallet", callback_data: "view_deposit" }],
+            [{ text: "⚡  Start Trading", callback_data: "view_trading_setup_gated" }],
+            [{ text: "🆘  Support", url: SUPPORT_BOT_URL }],
+          ],
+        },
+      });
+
+      // Auto-delete after 8 seconds
+      setTimeout(async () => {
+        try { await ctx.telegram.deleteMessage(ctx.from.id, msg.message_id); } catch { }
+      }, 8000);
+    } catch (err) {
+      logger.error({ err, telegramId: ctx.from.id }, "/zerobalance failed");
+    }
   });
 
   bot.on(message("text"), async (ctx) => {
