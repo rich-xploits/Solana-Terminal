@@ -13,21 +13,10 @@ export async function renderDashboard(ctx: Context, state: UserState): Promise<v
   const activeSub = await getActiveSubscription(String(state.telegramId));
 
   let portfolioValue = state.balance;
-  let holdingsText = "";
-
-  if (holdings.length > 0) {
-    for (const h of holdings.slice(0, 5)) {
-      const info = await getTokenInfo(h.tokenAddress);
-      if (!info) continue;
-      const value = h.amount * info.price;
-      const solValue = value / solPrice;
-      const change = ((info.price - h.avgBuyPrice) / h.avgBuyPrice) * 100;
-      const dir = change >= 0 ? "▲" : "▼";
-      holdingsText += `  ${info.symbol}  ${formatPrice(info.price)}  ${dir} ${Math.abs(change).toFixed(1)}%\n  ${h.amount.toFixed(4)} tokens  ≈ ${solValue.toFixed(4)} SOL\n\n`;
-      portfolioValue += solValue;
-    }
-  } else {
-    holdingsText = "  No positions open.\n";
+  for (const h of holdings) {
+    const info = await getTokenInfo(h.tokenAddress);
+    if (!info) continue;
+    portfolioValue += (h.amount * info.price) / solPrice;
   }
 
   const pnlSign = state.pnl >= 0 ? "+" : "";
@@ -50,10 +39,8 @@ export async function renderDashboard(ctx: Context, state: UserState): Promise<v
     `${portfolioValue.toFixed(6)} SOL  ·  ${pnlStr}\n` +
     `${sep}\n\n` +
     `✦  <b>Premium</b>\n` +
-    `${subStatus}\n\n` +
-    `${sep}\n` +
-    `▣  <b>Positions</b>\n` +
-    `${holdingsText}${sep}`;
+    `${subStatus}\n` +
+    `${sep}`;
 
   const keyboard = [
     [
