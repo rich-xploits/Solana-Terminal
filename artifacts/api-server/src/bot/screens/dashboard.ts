@@ -58,7 +58,7 @@ export async function renderDashboard(ctx: Context, state: UserState): Promise<v
   const keyboard = [
     [
       { text: "↻  Refresh", callback_data: "refresh_dashboard" },
-      { text: "▣  Portfolio", callback_data: "view_portfolio" },
+      { text: "▣  Positions", callback_data: "view_portfolio" },
     ],
     [
       { text: "Buy", callback_data: "goto_buy" },
