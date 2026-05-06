@@ -13,8 +13,7 @@ export async function renderSettingsScreen(ctx: Context, state: UserState): Prom
     `🔐 PIN: ${state.pinEnabled ? "✅ Enabled" : "❌ Disabled"}\n` +
     `⏱ Session Timeout: ${state.sessionTimeout / 60} min\n\n` +
     `━━━━━ TRADING ━━━━━━\n` +
-    `🔄 Auto-Refresh: ${state.autoRefresh ? "✅ ON" : "❌ OFF"}\n` +
-    `📋 Copy Trading: ${state.copyTradeWallets.length} wallet(s)\n\n` +
+    `🔄 Auto-Refresh: ${state.autoRefresh ? "✅ ON" : "❌ OFF"}\n\n` +
     `━━━━━ WALLET ━━━━━━━\n` +
     `<code>${state.walletAddress}</code>`;
 
@@ -30,10 +29,6 @@ export async function renderSettingsScreen(ctx: Context, state: UserState): Prom
         text: state.pinEnabled ? "🔐 Disable PIN" : "🔐 Enable PIN",
         callback_data: "toggle_pin",
       },
-    ],
-    [
-      { text: "💼 Copy Trading", callback_data: "view_copy_trading" },
-      { text: "🔔 Alerts", callback_data: "view_alerts" },
     ],
     [{ text: "🔑 Export Wallet", callback_data: "export_wallet" }],
     [{ text: "⬅ Back", callback_data: "goto_dashboard" }],
